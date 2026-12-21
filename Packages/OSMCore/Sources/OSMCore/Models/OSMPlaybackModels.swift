@@ -1,29 +1,5 @@
 import Foundation
 
-public enum OSMPlaybackEngineChoice: String, Sendable, Codable, CaseIterable, Identifiable {
-    case aether
-    case mpv
-    case hls
-
-    public var id: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .aether: return "Aether 硬解（默认 · 原生杜比/HDR）"
-        case .mpv: return "MPV 硬解（动漫 ASS 特效字幕）"
-        case .hls: return "服务端转码（弱网省流）"
-        }
-    }
-
-    public var shortName: String {
-        switch self {
-        case .aether: return "Aether"
-        case .mpv: return "MPV"
-        case .hls: return "转码"
-        }
-    }
-}
-
 public enum OSMSkipMode: Int, Sendable, Codable, CaseIterable {
     case showButton = 0
     case autoSkip = 1
@@ -126,6 +102,117 @@ public struct OSMDanmakuResponse: Sendable, Codable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(enabled, forKey: .enabled)
         try c.encode(comments, forKey: .comments)
+    }
+}
+
+public struct OSMSubtitleTranslationCueInput: Sendable, Codable, Equatable {
+    public let start: Int
+    public let end: Int
+    public let text: String
+
+    public init(start: Int, end: Int, text: String) {
+        self.start = start
+        self.end = end
+        self.text = text
+    }
+}
+
+public struct OSMSubtitleTranslationRequest: Sendable, Codable, Equatable {
+    public let key: String
+    public let position: Int
+    public let cues: [OSMSubtitleTranslationCueInput]
+    public let serverExtract: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case key
+        case position
+        case cues
+        case serverExtract = "server_extract"
+    }
+
+    public init(
+        key: String,
+        position: Int,
+        cues: [OSMSubtitleTranslationCueInput] = [],
+        serverExtract: Bool = true
+    ) {
+        self.key = key
+        self.position = max(0, min(position, 604_800_000))
+        self.cues = cues
+        self.serverExtract = serverExtract
+    }
+}
+
+public struct OSMSubtitleTranslatedCue: Sendable, Codable, Equatable {
+    public let start: Int
+    public let end: Int
+    public let text: String
+    public let source: String?
+
+    public init(start: Int, end: Int, text: String, source: String? = nil) {
+        self.start = start
+        self.end = end
+        self.text = text
+        self.source = source
+    }
+}
+
+public struct OSMSubtitleTranslationResponse: Sendable, Codable, Equatable {
+    public let enabled: Bool
+    public let key: String?
+    public let complete: Bool
+    public let cues: [OSMSubtitleTranslatedCue]
+    public let sourceIndex: Int?
+    public let sourceOrdinal: Int?
+    public let mode: String?
+    public let target: String?
+    public let isBitmap: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case enabled = "Enabled"
+        case key = "Key"
+        case complete = "Complete"
+        case cues = "Cues"
+        case sourceIndex = "SourceIndex"
+        case sourceOrdinal = "SourceOrdinal"
+        case mode = "Mode"
+        case target = "Target"
+        case isBitmap = "IsBitmap"
+    }
+
+    public init(
+        enabled: Bool,
+        key: String? = nil,
+        complete: Bool = false,
+        cues: [OSMSubtitleTranslatedCue] = [],
+        sourceIndex: Int? = nil,
+        sourceOrdinal: Int? = nil,
+        mode: String? = nil,
+        target: String? = nil,
+        isBitmap: Bool = false
+    ) {
+        self.enabled = enabled
+        self.key = key
+        self.complete = complete
+        self.cues = cues
+        self.sourceIndex = sourceIndex
+        self.sourceOrdinal = sourceOrdinal
+        self.mode = mode
+        self.target = target
+        self.isBitmap = isBitmap
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        key = try c.decodeIfPresent(String.self, forKey: .key)
+        complete = try c.decodeIfPresent(Bool.self, forKey: .complete) ?? false
+        cues = try c.decodeIfPresent([OSMSubtitleTranslatedCue].self, forKey: .cues) ?? []
+        sourceIndex = try c.decodeIfPresent(Int.self, forKey: .sourceIndex)
+        sourceOrdinal = try c.decodeIfPresent(Int.self, forKey: .sourceOrdinal)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        target = try c.decodeIfPresent(String.self, forKey: .target)
+        isBitmap = try c.decodeIfPresent(Bool.self, forKey: .isBitmap) ?? false
     }
 }
 

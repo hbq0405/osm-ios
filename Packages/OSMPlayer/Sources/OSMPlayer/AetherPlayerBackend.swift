@@ -21,6 +21,7 @@ public final class AetherPlayerBackend {
     public var onDiagnosticsChange: ((OSMPlayerDiagnostics) -> Void)?
     public var onTracksChange: (([OSMPlayerTrack], Int?, [OSMPlayerTrack], Int?) -> Void)?
     public var onSubtitleCuesChange: (([OSMRenderedSubtitleCue]) -> Void)?
+    public var onVideoSizeChange: ((CGSize) -> Void)?
 
     private var cancellables: Set<AnyCancellable> = []
     private var diagnostics = OSMPlayerDiagnostics()
@@ -82,7 +83,6 @@ public final class AetherPlayerBackend {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] decoder in
                 guard let self else { return }
-                self.diagnostics.engine = .aether
                 self.diagnostics.videoDecoder = decoder ?? "VideoToolbox (HW)"
                 self.onDiagnosticsChange?(self.diagnostics)
             }
@@ -169,8 +169,8 @@ public final class AetherPlayerBackend {
                             endTime: cue.endTime,
                             content: .bitmap(
                                 img.cgImage,
-                                width: Int(img.canvasSize.width),
-                                height: Int(img.canvasSize.height)
+                                position: img.position,
+                                canvasSize: img.canvasSize
                             )
                         )
                     }
@@ -178,12 +178,28 @@ public final class AetherPlayerBackend {
                 self.onSubtitleCuesChange?(mapped)
             }
             .store(in: &cancellables)
+
+        Publishers.CombineLatest3(
+            engine.$sourceVideoWidth,
+            engine.$sourceVideoHeight,
+            engine.$softwareDisplaySize
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] width, height, displaySize in
+            guard let self else { return }
+            if let displaySize, displaySize.width > 0, displaySize.height > 0 {
+                self.onVideoSizeChange?(displaySize)
+            } else if width > 0, height > 0 {
+                self.onVideoSizeChange?(CGSize(width: CGFloat(width), height: CGFloat(height)))
+            }
+        }
+        .store(in: &cancellables)
     }
 
     public func load(_ request: OSMPlaybackLoadRequest) async throws {
         var options = LoadOptions()
         options.httpHeaders = request.httpHeaders
-        if let subId = request.initialSubtitleTrackId, subId >= 0 {
+        if !request.suppressNativeSubtitles, let subId = request.initialSubtitleTrackId, subId >= 0 {
             options.initialSubtitleTrackID = subId
         }
         options.externalSubtitles = request.externalSubtitles.map {
@@ -197,6 +213,9 @@ public final class AetherPlayerBackend {
             audioSourceStreamIndex: request.initialAudioStreamIndex.map(Int32.init),
             discPlaylist: request.blurayPlaylist.map { String(format: "%05d.mpls", $0) }
         )
+        if request.suppressNativeSubtitles {
+            engine.clearSubtitle()
+        }
         engine.play()
     }
 

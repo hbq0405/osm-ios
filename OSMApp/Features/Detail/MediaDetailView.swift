@@ -139,16 +139,19 @@ struct MediaDetailView: View {
 
     private func heroHeader(_ media: OSMMediaItem) -> some View {
         ZStack(alignment: .bottom) {
-            AsyncImage(url: appState.imageURL(for: media, type: "Backdrop", maxWidth: 1280)
-                        ?? appState.imageURL(for: media, type: "Primary", maxWidth: 900)) { phase in
-                if case .success(let image) = phase {
-                    image.resizable().scaledToFill()
-                } else {
-                    OSMTheme.surface
+            Color.clear
+                .frame(height: 360)
+                .overlay {
+                    AsyncImage(url: appState.imageURL(for: media, type: "Backdrop", maxWidth: 1280)
+                                ?? appState.imageURL(for: media, type: "Primary", maxWidth: 900)) { phase in
+                        if case .success(let image) = phase {
+                            image.resizable().scaledToFill()
+                        } else {
+                            OSMTheme.surface
+                        }
+                    }
                 }
-            }
-            .frame(height: 360)
-            .clipped()
+                .clipped()
 
             LinearGradient(
                 stops: [
@@ -215,7 +218,7 @@ struct MediaDetailView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "play.fill")
-                        Text(hasResume ? "继续播放 · \(target.episodeCodeLabel ?? formatMinSec(target.resumePositionSeconds))" : "立即硬解播放")
+                        Text(hasResume ? "继续播放 · \(target.episodeCodeLabel ?? formatMinSec(target.resumePositionSeconds))" : "立即播放")
                             .fontWeight(.bold)
                     }
                     .foregroundStyle(.black)
@@ -418,6 +421,9 @@ struct MediaDetailView: View {
         }
         if let c = source.container, !c.isEmpty {
             tags.append(c.uppercased())
+        }
+        if let plan = source.subtitleTranslation {
+            tags.append(plan.isConvertMode ? "繁简转换" : "AI实时字幕")
         }
         return tags
     }

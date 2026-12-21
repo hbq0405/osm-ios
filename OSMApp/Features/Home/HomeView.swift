@@ -14,7 +14,8 @@ struct HomeView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        ScrollView {
+        ZStack(alignment: .topLeading) {
+            ScrollView {
             LazyVStack(alignment: .leading, spacing: 26) {
                 // Full-bleed Immersive Hero Carousel (MoviePilot iOS style in OSM Emerald Glass)
                 if !heroItems.isEmpty {
@@ -77,32 +78,13 @@ struct HomeView: View {
                             LazyHStack(spacing: 12) {
                                 ForEach(libraries) { lib in
                                     NavigationLink(value: LibraryNavTarget(library: lib)) {
-                                        ZStack(alignment: .bottomLeading) {
-                                            OSMArtworkImage(
-                                                url: appState.imageURL(for: lib, type: "Primary", maxWidth: 480),
-                                                aspectRatio: 16.0 / 9.0,
-                                                cornerRadius: 16
-                                            )
-                                            .frame(width: 176)
-
-                                            LinearGradient(
-                                                colors: [.clear, .black.opacity(0.78)],
-                                                startPoint: .top,
-                                                endPoint: .bottom
-                                            )
-                                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                                            HStack(spacing: 6) {
-                                                Image(systemName: iconForLibrary(lib))
-                                                    .font(.caption.weight(.bold))
-                                                    .foregroundStyle(appState.accentColor)
-                                                Text(lib.name)
-                                                    .font(.subheadline.weight(.bold))
-                                                    .foregroundStyle(.white)
-                                                    .lineLimit(1)
-                                            }
-                                            .padding(11)
-                                        }
+                                        OSMLibraryCard(
+                                            library: lib,
+                                            imageURL: appState.imageURL(for: lib, type: "Primary", maxWidth: 480),
+                                            accent: appState.accentColor,
+                                            cornerRadius: 16
+                                        )
+                                        .frame(width: 176)
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -144,19 +126,50 @@ struct HomeView: View {
                     }
                 }
             }
-            .padding(.bottom, 108)
+            .padding(.bottom, appState.musicPlayer.currentTrack != nil ? 170 : 108)
         }
         .ignoresSafeArea(edges: .top)
+        .refreshable {
+            await loadHomeData()
+        }
+
+            if let active = appState.activeAccount {
+                Button {
+                    appState.accountSwitcherPresented = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(appState.accentColor)
+                            .frame(width: 7, height: 7)
+                        Text(active.serverName)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text("· \(active.username)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .osmGlassPill()
+                    .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 16)
+                .padding(.top, 6)
+            }
+        }
         .background(Color.clear)
         .toolbar(.hidden, for: .navigationBar)
         .navigationDestination(for: OSMMediaItem.self) { item in
             MediaDetailView(itemId: item.id, initialItem: item)
         }
         .navigationDestination(for: LibraryNavTarget.self) { target in
-            LibraryItemsView(library: target.library)
-        }
-        .refreshable {
-            await loadHomeData()
+            LibraryDestinationView(library: target.library)
         }
         .task {
             await loadHomeData()
@@ -170,18 +183,21 @@ struct HomeView: View {
         TabView(selection: $heroIndex) {
             ForEach(Array(heroItems.enumerated()), id: \.element.id) { idx, item in
                 ZStack(alignment: .bottom) {
-                    AsyncImage(url: appState.imageURL(for: item, type: "Backdrop", maxWidth: 1280)
-                                ?? appState.imageURL(for: item, type: "Primary", maxWidth: 900)) { phase in
-                        if case .success(let image) = phase {
-                            image
-                                .resizable()
-                                .scaledToFill()
-                        } else {
-                            OSMTheme.surface
+                    Color.clear
+                        .frame(height: 460)
+                        .overlay {
+                            AsyncImage(url: appState.imageURL(for: item, type: "Backdrop", maxWidth: 1280)
+                                        ?? appState.imageURL(for: item, type: "Primary", maxWidth: 900)) { phase in
+                                if case .success(let image) = phase {
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    OSMTheme.surface
+                                }
+                            }
                         }
-                    }
-                    .frame(height: 460)
-                    .clipped()
+                        .clipped()
 
                     // Smooth cinematic vignette fade into obsidian canvas
                     LinearGradient(
@@ -232,7 +248,7 @@ struct HomeView: View {
                                 Button {
                                     appState.play(item: item)
                                 } label: {
-                                    Label("立即硬解播放", systemImage: "play.fill")
+                                    Label("立即播放", systemImage: "play.fill")
                                         .font(.subheadline.weight(.bold))
                                         .foregroundStyle(.black)
                                         .padding(.horizontal, 22)
@@ -274,16 +290,6 @@ struct HomeView: View {
         .padding(.horizontal, 18)
     }
 
-    private func iconForLibrary(_ lib: OSMMediaItem) -> String {
-        switch lib.collectionType?.lowercased() {
-        case "movies": return "film"
-        case "tvshows": return "tv"
-        case "music": return "music.note"
-        case "boxsets": return "rectangle.stack"
-        default: return "folder"
-        }
-    }
-
     private func loadHomeData() async {
         guard let api = appState.api else { return }
         isLoading = true
@@ -301,7 +307,7 @@ struct HomeView: View {
             self.libraries = views
 
             var sections: [(library: OSMMediaItem, items: [OSMMediaItem])] = []
-            for lib in views.prefix(6) where lib.collectionType != "music" && lib.collectionType != "boxsets" {
+            for lib in views.prefix(6) where !["music", "boxsets", "photos"].contains(lib.collectionType?.lowercased() ?? "") {
                 if let latest = try? await api.fetchLatestItems(parentId: lib.id, limit: 14), !latest.isEmpty {
                     sections.append((lib, latest))
                 }

@@ -11,14 +11,12 @@ public struct OSMLibrarySortPreference: Sendable, Codable, Equatable {
 }
 
 /// Persists user playback preferences including:
-/// - Preferred hardware decoding engine (`aether` default, `mpv` for complex anime ASS, `hls` fallback)
 /// - Skip intro/commercial/credits behavior
 /// - `etkn-tv`-style per-series-season **audio track ordinal lock** (remembers "Nth audio track"
 ///   per season across episodes and restarts without trusting inconsistent language tags/indices)
 /// - Per-library sort memory
 public actor OSMPlaybackPreferencesStore {
     private let defaults: UserDefaults
-    private let engineKey = "osm.ios.pref.engine.v1"
     private let skipModeKey = "osm.ios.pref.skipMode.v1"
     private let audioOrdinalMapKey = "osm.ios.pref.seasonAudioOrdinal.v1"
     private let librarySortMapKey = "osm.ios.pref.librarySort.v1"
@@ -30,18 +28,6 @@ public actor OSMPlaybackPreferencesStore {
         } else {
             self.defaults = .standard
         }
-    }
-
-    public func preferredEngine() -> OSMPlaybackEngineChoice {
-        guard let raw = defaults.string(forKey: engineKey),
-              let choice = OSMPlaybackEngineChoice(rawValue: raw) else {
-            return .aether
-        }
-        return choice
-    }
-
-    public func setPreferredEngine(_ choice: OSMPlaybackEngineChoice) {
-        defaults.set(choice.rawValue, forKey: engineKey)
     }
 
     public func skipMode() -> OSMSkipMode {

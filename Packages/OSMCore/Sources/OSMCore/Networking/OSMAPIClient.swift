@@ -266,6 +266,7 @@ public actor OSMAPIClient {
 
     public func fetchLibraryItems(
         parentId: String? = nil,
+        includeItemTypes: String? = nil,
         sortBy: String = "DateCreated",
         sortOrder: String = "Descending",
         filters: String? = nil,
@@ -285,6 +286,9 @@ public actor OSMAPIClient {
         if let parentId, !parentId.isEmpty {
             query.append(URLQueryItem(name: "ParentId", value: parentId))
         }
+        if let includeItemTypes, !includeItemTypes.isEmpty {
+            query.append(URLQueryItem(name: "IncludeItemTypes", value: includeItemTypes))
+        }
         if let filters, !filters.isEmpty {
             query.append(URLQueryItem(name: "Filters", value: filters))
         }
@@ -292,6 +296,195 @@ public actor OSMAPIClient {
             query.append(URLQueryItem(name: "SearchTerm", value: searchTerm))
         }
         return try await request(method: "GET", path: "\(encodedUserPath)/Items", query: query)
+    }
+
+    public func fetchLibraryFolders(
+        libraryId: String,
+        folderId: String? = nil,
+        sortBy: String = "SortName",
+        sortOrder: String = "Ascending",
+        startIndex: Int = 0,
+        limit: Int = 60
+    ) async throws -> OSMItemsPage<OSMMediaItem> {
+        let encodedLib = libraryId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? libraryId
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "SortBy", value: sortBy),
+            URLQueryItem(name: "SortOrder", value: sortOrder),
+            URLQueryItem(name: "StartIndex", value: String(startIndex)),
+            URLQueryItem(name: "Limit", value: String(limit)),
+            URLQueryItem(name: "Fields", value: "Overview,Genres,PrimaryImageAspectRatio")
+        ]
+        if let folderId, !folderId.isEmpty {
+            query.append(URLQueryItem(name: "FolderId", value: folderId))
+        }
+        return try await request(
+            method: "GET",
+            path: "\(encodedUserPath)/Libraries/\(encodedLib)/Folders",
+            query: query
+        )
+    }
+
+    // MARK: - Music Library
+
+    public func fetchMusicRecommended(parentId: String, frequentLimit: Int = 12) async throws -> OSMMusicRecommendedResponse {
+        try await request(
+            method: "GET",
+            path: "\(encodedUserPath)/Music",
+            query: [
+                URLQueryItem(name: "ParentId", value: parentId),
+                URLQueryItem(name: "Tab", value: "recommended"),
+                URLQueryItem(name: "FrequentLimit", value: String(frequentLimit))
+            ]
+        )
+    }
+
+    public func fetchMusicGroups(
+        parentId: String,
+        tab: String,
+        key: String? = nil,
+        sortBy: String = "SortName",
+        sortOrder: String = "Ascending",
+        startIndex: Int = 0,
+        limit: Int = 60
+    ) async throws -> OSMMusicGroupsResponse {
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "ParentId", value: parentId),
+            URLQueryItem(name: "Tab", value: tab),
+            URLQueryItem(name: "SortBy", value: sortBy),
+            URLQueryItem(name: "SortOrder", value: sortOrder),
+            URLQueryItem(name: "StartIndex", value: String(startIndex)),
+            URLQueryItem(name: "Limit", value: String(limit))
+        ]
+        if let key, !key.isEmpty {
+            query.append(URLQueryItem(name: "Key", value: key))
+        }
+        return try await request(method: "GET", path: "\(encodedUserPath)/Music", query: query)
+    }
+
+    public func fetchMusicTracks(
+        parentId: String,
+        tab: String,
+        key: String? = nil,
+        albumKey: String? = nil,
+        audioOnly: Bool = false,
+        tracksOnly: Bool = false,
+        sortBy: String = "SortName",
+        sortOrder: String = "Ascending",
+        startIndex: Int = 0,
+        limit: Int = 100
+    ) async throws -> OSMMusicTracksResponse {
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "ParentId", value: parentId),
+            URLQueryItem(name: "Tab", value: tab),
+            URLQueryItem(name: "SortBy", value: sortBy),
+            URLQueryItem(name: "SortOrder", value: sortOrder),
+            URLQueryItem(name: "StartIndex", value: String(startIndex)),
+            URLQueryItem(name: "Limit", value: String(limit))
+        ]
+        if let key, !key.isEmpty {
+            query.append(URLQueryItem(name: "Key", value: key))
+        }
+        if let albumKey, !albumKey.isEmpty {
+            query.append(URLQueryItem(name: "AlbumKey", value: albumKey))
+        }
+        if audioOnly {
+            query.append(URLQueryItem(name: "AudioOnly", value: "1"))
+        }
+        if tracksOnly {
+            query.append(URLQueryItem(name: "Tracks", value: "1"))
+        }
+        return try await request(method: "GET", path: "\(encodedUserPath)/Music", query: query)
+    }
+
+    public func fetchMusicLyrics(itemId: String, mediaSourceId: String? = nil) async throws -> OSMMusicLyricsResponse {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        var query: [URLQueryItem] = []
+        if let mediaSourceId, !mediaSourceId.isEmpty {
+            query.append(URLQueryItem(name: "MediaSourceId", value: mediaSourceId))
+        }
+        return try await request(method: "GET", path: "/api/tv/Music/\(encoded)/Lyrics", query: query)
+    }
+
+    // MARK: - Photos Library (`/api/tv/Users/{uid}/Photos*`)
+
+    public static func numericLibraryId(from rawLibraryId: String) -> Int? {
+        let cleaned = rawLibraryId.replacingOccurrences(of: "library-", with: "")
+        return Int(cleaned)
+    }
+
+    public func fetchPhotos(
+        libraryId: Int?,
+        sort: String = "taken_at",
+        order: String = "desc",
+        start: Int = 0,
+        limit: Int = 80,
+        searchQuery: String? = nil,
+        dateFrom: String? = nil,
+        dateTo: String? = nil,
+        personIds: [Int] = [],
+        country: String? = nil,
+        admin1: String? = nil,
+        city: String? = nil
+    ) async throws -> OSMPhotosPageResponse {
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "sort", value: sort),
+            URLQueryItem(name: "order", value: order),
+            URLQueryItem(name: "start", value: String(start)),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+        if let libraryId {
+            query.append(URLQueryItem(name: "library_id", value: String(libraryId)))
+        }
+        if let q = searchQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            query.append(URLQueryItem(name: "q", value: q))
+        }
+        if let dateFrom, !dateFrom.isEmpty {
+            query.append(URLQueryItem(name: "date_from", value: dateFrom))
+        }
+        if let dateTo, !dateTo.isEmpty {
+            query.append(URLQueryItem(name: "date_to", value: dateTo))
+        }
+        if !personIds.isEmpty {
+            query.append(URLQueryItem(name: "person_ids", value: personIds.map(String.init).joined(separator: ",")))
+        }
+        if let country, !country.isEmpty {
+            query.append(URLQueryItem(name: "country", value: country))
+        }
+        if let admin1, !admin1.isEmpty {
+            query.append(URLQueryItem(name: "admin1", value: admin1))
+        }
+        if let city, !city.isEmpty {
+            query.append(URLQueryItem(name: "city", value: city))
+        }
+        return try await request(method: "GET", path: "\(encodedUserPath)/Photos", query: query)
+    }
+
+    public func fetchPhotoDetail(photoId: Int) async throws -> OSMPhotoDetailResponse {
+        try await request(method: "GET", path: "\(encodedUserPath)/Photos/\(photoId)")
+    }
+
+    public func fetchPhotoTimeline(libraryId: Int?) async throws -> OSMPhotoTimelineResponse {
+        var query: [URLQueryItem] = []
+        if let libraryId {
+            query.append(URLQueryItem(name: "library_id", value: String(libraryId)))
+        }
+        return try await request(method: "GET", path: "\(encodedUserPath)/Photos/Timeline", query: query)
+    }
+
+    public func fetchPhotoPeople(libraryId: Int?) async throws -> OSMPhotoPeopleResponse {
+        var query: [URLQueryItem] = []
+        if let libraryId {
+            query.append(URLQueryItem(name: "library_id", value: String(libraryId)))
+        }
+        return try await request(method: "GET", path: "\(encodedUserPath)/Photos/People", query: query)
+    }
+
+    public func fetchPhotoPlaces(libraryId: Int?) async throws -> OSMPhotoPlacesResponse {
+        var query: [URLQueryItem] = []
+        if let libraryId {
+            query.append(URLQueryItem(name: "library_id", value: String(libraryId)))
+        }
+        return try await request(method: "GET", path: "\(encodedUserPath)/Photos/Places", query: query)
     }
 
     public func fetchFavoriteItems(startIndex: Int = 0, limit: Int = 40) async throws -> OSMItemsPage<OSMMediaItem> {
@@ -382,6 +575,26 @@ public actor OSMAPIClient {
             query.append(URLQueryItem(name: "PlaySessionId", value: playSessionId))
         }
         return try await request(method: "GET", path: "/api/tv/Items/\(encoded)/Danmaku", query: query)
+    }
+
+    public func requestSubtitleTranslation(
+        itemId: String,
+        mediaSourceId: String,
+        playSessionId: String,
+        payload: OSMSubtitleTranslationRequest
+    ) async throws -> OSMSubtitleTranslationResponse {
+        let encodedItem = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        let encodedSource = mediaSourceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? mediaSourceId
+        var query: [URLQueryItem] = []
+        if !playSessionId.isEmpty {
+            query.append(URLQueryItem(name: "PlaySessionId", value: playSessionId))
+        }
+        return try await request(
+            method: "POST",
+            path: "/api/tv/Items/\(encodedItem)/\(encodedSource)/SubtitleTranslation",
+            query: query,
+            body: payload
+        )
     }
 
     public func reportPlaybackStarted(_ payload: OSMPlaybackReportPayload) async {
@@ -480,7 +693,13 @@ public actor OSMAPIClient {
 
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = path.contains("/discover/pt-resources") ? 60 : 30
+        if path.contains("/discover/pt-resources") {
+            req.timeoutInterval = 60
+        } else if path.hasSuffix("/SubtitleTranslation") {
+            req.timeoutInterval = 15
+        } else {
+            req.timeoutInterval = 30
+        }
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if bodyData != nil {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")

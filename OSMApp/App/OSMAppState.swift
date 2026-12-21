@@ -68,6 +68,7 @@ public final class OSMAppState {
     public private(set) var isBootstrapping = true
     public private(set) var activeAccount: OSMSavedAccount?
     public private(set) var savedAccounts: [OSMSavedAccount] = []
+    public private(set) var savedServers: [OSMSavedServer] = []
     public private(set) var currentUser: OSMUser?
     public private(set) var api: OSMAPIClient?
     public private(set) var resolvedBaseURL: String = ""
@@ -77,14 +78,20 @@ public final class OSMAppState {
     public var searchPresented = false
     public var activePlayback: OSMPlaybackLaunch?
     public var activeWebBridge: OSMWebBridgeDestination?
+    public var musicPlayerSheetPresented = false
+    public var accountSwitcherPresented = false
+    public var addAccountModalServerURL: String?
+    public var addAccountSheetPresented = false
+    public let musicPlayer = OSMMusicPlayerManager()
     public var homeRefreshRevision: Int = 0
     public var authErrorMessage: String?
+    public var lastServerEntry: String = ""
+    public var rememberAccountDefault: Bool = true
 
-    // Appearance settings
+    // Appearance & playback settings
     public var accentColor: Color = OSMTheme.emerald
     public var followServerAccent = true
     public var pureBlackMode = false
-    public var preferredEngine: OSMPlaybackEngineChoice = .aether
     public var skipMode: OSMSkipMode = .showButton
 
     private var sseTask: Task<Void, Never>?
@@ -111,9 +118,11 @@ public final class OSMAppState {
         isBootstrapping = true
         defer { isBootstrapping = false }
 
-        preferredEngine = await preferencesStore.preferredEngine()
         skipMode = await preferencesStore.skipMode()
         savedAccounts = await sessionStore.savedAccounts()
+        savedServers = await sessionStore.savedServers()
+        lastServerEntry = await sessionStore.lastServerEntry()
+        rememberAccountDefault = await sessionStore.rememberAccountPreference()
 
         guard let restored = await sessionStore.activeAccount() else {
             return
@@ -121,18 +130,28 @@ public final class OSMAppState {
         await activateSession(account: restored.account, token: restored.token)
     }
 
-    public func login(serverEntry: String, username: String, password: String) async throws {
+    public func login(
+        serverEntry: String,
+        username: String,
+        password: String,
+        rememberAccount: Bool = true,
+        customServerName: String? = nil
+    ) async throws {
         authErrorMessage = nil
+        let normalizedEntry = OSMURLNormalizer.normalizeBaseURL(serverEntry)
         let identity = await makeIdentity()
-        let client = OSMAPIClient(serverEntry: serverEntry, identity: identity)
+        let client = OSMAPIClient(serverEntry: normalizedEntry, identity: identity)
         let probed = try await client.probeAndRegister()
         let auth = try await client.authenticate(username: username, password: password)
         let me = (try? await client.fetchCurrentUser()) ?? auth.user
 
+        let trimmedCustomName = customServerName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedServerName = (trimmedCustomName?.isEmpty == false ? trimmedCustomName! : probed.serverName)
+
         let account = OSMSavedAccount(
-            serverEntry: serverEntry,
+            serverEntry: normalizedEntry,
             serverId: probed.serverId,
-            serverName: probed.serverName,
+            serverName: resolvedServerName,
             userId: me.id,
             username: me.name,
             primaryImageTag: me.primaryImageTag,
@@ -142,35 +161,89 @@ public final class OSMAppState {
             privateAccount: me.privateAccount || (auth.privateAccount ?? false),
             lastUsedAt: Date()
         )
-        try await sessionStore.save(account: account, token: auth.accessToken)
+        try await sessionStore.save(
+            account: account,
+            token: auth.accessToken,
+            password: rememberAccount ? password : nil,
+            rememberAccount: rememberAccount
+        )
         savedAccounts = await sessionStore.savedAccounts()
+        savedServers = await sessionStore.savedServers()
+        lastServerEntry = normalizedEntry
+        rememberAccountDefault = rememberAccount
+
+        musicPlayer.stop()
+        sseTask?.cancel()
+        sseTask = nil
 
         self.activeAccount = account
         self.currentUser = me
         self.api = client
         self.accessToken = auth.accessToken
         self.resolvedBaseURL = (try? await client.currentEndpoint()) ?? account.serverEntry
+        self.homeRefreshRevision += 1
 
         await refreshAppearance()
         startHomeEventsSSE()
     }
 
+    public func quickLogin(account: OSMSavedAccount) async throws {
+        authErrorMessage = nil
+        if let token = await sessionStore.token(for: account), !token.isEmpty {
+            musicPlayer.stop()
+            sseTask?.cancel()
+            sseTask = nil
+            await sessionStore.setActive(accountId: account.id)
+            await activateSession(account: account, token: token)
+            self.homeRefreshRevision += 1
+            return
+        }
+        guard let password = await sessionStore.rememberedPassword(for: account) else {
+            throw OSMAPIError.unauthorized("该账号未保存密码，请手动输入密码登录")
+        }
+        try await login(
+            serverEntry: account.serverEntry,
+            username: account.username,
+            password: password,
+            rememberAccount: true,
+            customServerName: account.serverName
+        )
+    }
+
+    public func forgetAccount(_ account: OSMSavedAccount) async {
+        await sessionStore.remove(accountId: account.id)
+        savedAccounts = await sessionStore.savedAccounts()
+    }
+
+    public func removeSavedServer(_ server: OSMSavedServer) async {
+        await sessionStore.removeServer(serverEntry: server.serverEntry)
+        savedServers = await sessionStore.savedServers()
+        savedAccounts = await sessionStore.savedAccounts()
+    }
+
+    public func presentAddAccount(forServer serverEntry: String? = nil) {
+        addAccountModalServerURL = serverEntry
+        addAccountSheetPresented = true
+    }
+
     public func switchAccount(to account: OSMSavedAccount) async {
-        guard let token = await sessionStore.token(for: account) else { return }
-        await sessionStore.setActive(accountId: account.id)
-        await activateSession(account: account, token: token)
+        try? await quickLogin(account: account)
     }
 
     public func logoutCurrent() async {
+        musicPlayer.stop()
         sseTask?.cancel()
         sseTask = nil
         if let api {
             await api.logout()
         }
         if let activeAccount {
-            await sessionStore.remove(accountId: activeAccount.id)
+            lastServerEntry = activeAccount.serverEntry
+            await sessionStore.setLastServerEntry(activeAccount.serverEntry)
+            await sessionStore.signOutCurrentSession(accountId: activeAccount.id)
         }
         savedAccounts = await sessionStore.savedAccounts()
+        savedServers = await sessionStore.savedServers()
         activeAccount = nil
         currentUser = nil
         api = nil
@@ -179,10 +252,52 @@ public final class OSMAppState {
     }
 
     public func play(item: OSMMediaItem, sourceId: String? = nil, startFromBeginning: Bool = false) {
+        if item.type == "Audio" {
+            musicPlayer.play(track: item, in: [item], appState: self)
+            return
+        }
+        if musicPlayer.isPlaying {
+            musicPlayer.pause()
+        }
         activePlayback = OSMPlaybackLaunch(
             item: item,
             preferredSourceId: sourceId,
             startFromBeginning: startFromBeginning
+        )
+    }
+
+    public func playMusic(track: OSMMediaItem, in tracks: [OSMMediaItem], mode: OSMMusicPlayMode? = nil) {
+        musicPlayer.play(track: track, in: tracks, mode: mode, appState: self)
+    }
+
+    public func musicArtworkURL(for group: OSMMusicGroup, maxWidth: Int = 400) -> URL? {
+        guard !resolvedBaseURL.isEmpty else { return nil }
+        return OSMPlaybackAddressResolver.musicGroupArtworkURL(
+            serverBaseURL: resolvedBaseURL,
+            token: accessToken,
+            group: group,
+            maxWidth: maxWidth
+        )
+    }
+
+    public func photoImageURL(photoId: Int, size: OSMPhotoImageSize = .small) -> URL? {
+        guard !resolvedBaseURL.isEmpty, let uid = currentUser?.id ?? activeAccount?.userId else { return nil }
+        return OSMPlaybackAddressResolver.photoImageURL(
+            serverBaseURL: resolvedBaseURL,
+            token: accessToken,
+            userId: uid,
+            photoId: photoId,
+            size: size
+        )
+    }
+
+    public func photoFaceThumbURL(faceId: Int) -> URL? {
+        guard !resolvedBaseURL.isEmpty, let uid = currentUser?.id ?? activeAccount?.userId else { return nil }
+        return OSMPlaybackAddressResolver.photoFaceThumbURL(
+            serverBaseURL: resolvedBaseURL,
+            token: accessToken,
+            userId: uid,
+            faceId: faceId
         )
     }
 
@@ -205,11 +320,6 @@ public final class OSMAppState {
             userId: user.id,
             imageTag: user.primaryImageTag
         )
-    }
-
-    public func updatePreferredEngine(_ choice: OSMPlaybackEngineChoice) {
-        preferredEngine = choice
-        Task { await preferencesStore.setPreferredEngine(choice) }
     }
 
     public func updateSkipMode(_ mode: OSMSkipMode) {

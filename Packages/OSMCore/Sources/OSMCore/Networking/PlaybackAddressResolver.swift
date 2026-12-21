@@ -148,18 +148,162 @@ public enum OSMPlaybackAddressResolver {
             tag = item.imageTags?[type] ?? (type == "Primary" ? item.primaryImageTag : nil)
         }
 
-        guard let tag, !tag.isEmpty else { return nil }
-        let encodedId = targetId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetId
-        var comps = URLComponents(string: "\(base)/api/tv/Items/\(encodedId)/Images/\(type)")
+        if let tag, !tag.isEmpty {
+            let encodedId = targetId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetId
+            var comps = URLComponents(string: "\(base)/api/tv/Items/\(encodedId)/Images/\(type)")
+            var query: [URLQueryItem] = [
+                URLQueryItem(name: "tag", value: tag),
+                URLQueryItem(name: "maxWidth", value: String(maxWidth)),
+                URLQueryItem(name: "quality", value: "90")
+            ]
+            if !token.isEmpty {
+                query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+            }
+            comps?.queryItems = query
+            return comps?.url
+        }
+
+        // Emby/OSM Photo items may omit `ImageTags["Primary"]` while still serving `/Images/Primary`.
+        if type == "Primary", item.type == "Photo" {
+            let encodedId = targetId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetId
+            var comps = URLComponents(string: "\(base)/api/tv/Items/\(encodedId)/Images/Primary")
+            var query: [URLQueryItem] = [
+                URLQueryItem(name: "maxWidth", value: String(maxWidth)),
+                URLQueryItem(name: "quality", value: "92")
+            ]
+            if !token.isEmpty {
+                query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+            }
+            comps?.queryItems = query
+            return comps?.url
+        }
+
+        return nil
+    }
+
+    public static func musicGroupArtworkURL(
+        serverBaseURL: String,
+        token: String,
+        group: OSMMusicGroup,
+        maxWidth: Int = 400
+    ) -> URL? {
+        let base = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        if let hash = group.artworkHash, !hash.isEmpty {
+            var comps = URLComponents(string: "\(base)/api/image_proxy")
+            var query: [URLQueryItem] = [
+                URLQueryItem(name: "cache", value: hash),
+                URLQueryItem(name: "maxWidth", value: String(maxWidth))
+            ]
+            if group.kind == "artists" {
+                query.append(URLQueryItem(name: "variantGroup", value: "avatar"))
+            }
+            comps?.queryItems = query
+            return comps?.url
+        }
+        if group.kind == "artists", let artistImg = group.artistImage {
+            let encodedId = artistImg.itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? artistImg.itemId
+            var comps = URLComponents(string: "\(base)/api/tv/Items/\(encodedId)/Images/Backdrop/\(artistImg.index)")
+            var query: [URLQueryItem] = [
+                URLQueryItem(name: "tag", value: artistImg.tag),
+                URLQueryItem(name: "maxWidth", value: String(maxWidth))
+            ]
+            if !token.isEmpty {
+                query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+            }
+            comps?.queryItems = query
+            return comps?.url
+        }
+        if let itemId = group.representativeItemId, !itemId.isEmpty,
+           let tag = group.imageTags?["Primary"] ?? group.primaryImageTag, !tag.isEmpty {
+            let encodedId = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+            var comps = URLComponents(string: "\(base)/api/tv/Items/\(encodedId)/Images/Primary")
+            var query: [URLQueryItem] = [
+                URLQueryItem(name: "tag", value: tag),
+                URLQueryItem(name: "maxWidth", value: String(maxWidth)),
+                URLQueryItem(name: "quality", value: "90")
+            ]
+            if !token.isEmpty {
+                query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+            }
+            comps?.queryItems = query
+            return comps?.url
+        }
+        return nil
+    }
+
+    public static func audioStreamURL(
+        serverBaseURL: String,
+        token: String,
+        userId: String,
+        itemId: String,
+        source: OSMMediaSource,
+        playSessionId: String,
+        forceFLAC: Bool = false
+    ) throws -> URL {
+        if forceFLAC {
+            let base = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+            let encodedId = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+            guard var comps = URLComponents(string: "\(base)/api/tv/Audio/\(encodedId)/stream") else {
+                throw OSMPlaybackAddressError.invalidAddress
+            }
+            var query: [URLQueryItem] = [
+                URLQueryItem(name: "Format", value: "flac"),
+                URLQueryItem(name: "MediaSourceId", value: source.id)
+            ]
+            if !playSessionId.isEmpty {
+                query.append(URLQueryItem(name: "PlaySessionId", value: playSessionId))
+            }
+            if !token.isEmpty {
+                query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+            }
+            comps.queryItems = query
+            guard let url = comps.url else {
+                throw OSMPlaybackAddressError.invalidAddress
+            }
+            return url
+        }
+        return try resolveStreamURL(
+            source: source,
+            serverBaseURL: serverBaseURL,
+            token: token,
+            userId: userId
+        )
+    }
+
+    public static func photoImageURL(
+        serverBaseURL: String,
+        token: String,
+        userId: String,
+        photoId: Int,
+        size: OSMPhotoImageSize = .small
+    ) -> URL? {
+        guard !userId.isEmpty else { return nil }
+        let base = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        let encodedUser = userId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userId
+        var comps = URLComponents(string: "\(base)/api/tv/Users/\(encodedUser)/Photos/\(photoId)/Image")
         var query: [URLQueryItem] = [
-            URLQueryItem(name: "tag", value: tag),
-            URLQueryItem(name: "maxWidth", value: String(maxWidth)),
-            URLQueryItem(name: "quality", value: "90")
+            URLQueryItem(name: "size", value: size.rawValue)
         ]
         if !token.isEmpty {
-            query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+            query.append(URLQueryItem(name: "api_key", value: token))
         }
         comps?.queryItems = query
+        return comps?.url
+    }
+
+    public static func photoFaceThumbURL(
+        serverBaseURL: String,
+        token: String,
+        userId: String,
+        faceId: Int
+    ) -> URL? {
+        guard !userId.isEmpty else { return nil }
+        let base = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        let encodedUser = userId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userId
+        var comps = URLComponents(string: "\(base)/api/tv/Users/\(encodedUser)/Photos/Faces/\(faceId)/Thumb")
+        if !token.isEmpty {
+            comps?.queryItems = [URLQueryItem(name: "api_key", value: token)]
+        }
         return comps?.url
     }
 

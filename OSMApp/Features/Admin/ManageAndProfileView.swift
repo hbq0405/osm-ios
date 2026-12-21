@@ -67,30 +67,13 @@ struct ManageAndProfileView: View {
                     }
                 }
 
-                // Playback & Hardware Decode Preferences
+                // Playback & Appearance Preferences
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("硬解与外观偏好")
+                    Text("播放与外观偏好")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(OSMTheme.textPrimary)
 
                     VStack(spacing: 0) {
-                        HStack {
-                            Label("默认硬解内核", systemImage: "cpu.fill")
-                                .foregroundStyle(OSMTheme.textPrimary)
-                            Spacer()
-                            Picker("", selection: Binding(
-                                get: { appState.preferredEngine },
-                                set: { appState.updatePreferredEngine($0) }
-                            )) {
-                                Text("Aether 硬解").tag(OSMPlaybackEngineChoice.aether)
-                                Text("MPV 字幕内核").tag(OSMPlaybackEngineChoice.mpv)
-                            }
-                            .pickerStyle(.menu)
-                        }
-                        .padding(14)
-
-                        Divider().overlay(OSMTheme.hairline)
-
                         HStack {
                             Label("片头 / 广告跳过", systemImage: "forward.end.fill")
                                 .foregroundStyle(OSMTheme.textPrimary)
@@ -181,6 +164,22 @@ struct ManageAndProfileView: View {
                     .lineLimit(1)
             }
             Spacer()
+
+            Button {
+                appState.accountSwitcherPresented = true
+            } label: {
+                HStack(spacing: 4) {
+                    Text("切换")
+                        .font(.caption.weight(.semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundStyle(appState.accentColor)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .osmGlassPill(tint: appState.accentColor)
+            }
+            .buttonStyle(.plain)
         }
         .padding(16)
         .osmGlassCard(cornerRadius: 22, tint: appState.accentColor)

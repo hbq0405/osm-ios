@@ -39,6 +39,27 @@ public struct OSMClientIdentity: Sendable, Codable, Equatable {
     }
 }
 
+/// Persisted server endpoint metadata so users can quickly pick or switch between multiple OSM servers.
+public struct OSMSavedServer: Sendable, Codable, Identifiable, Equatable, Hashable {
+    public var id: String { serverEntry.lowercased() }
+    public let serverEntry: String
+    public let serverId: String
+    public let serverName: String
+    public let lastUsedAt: Date
+
+    public init(
+        serverEntry: String,
+        serverId: String,
+        serverName: String,
+        lastUsedAt: Date = Date()
+    ) {
+        self.serverEntry = OSMURLNormalizer.normalizeBaseURL(serverEntry)
+        self.serverId = serverId
+        self.serverName = serverName
+        self.lastUsedAt = lastUsedAt
+    }
+}
+
 /// Persisted server + user session metadata (token itself is stored in Keychain).
 public struct OSMSavedAccount: Sendable, Codable, Identifiable, Equatable, Hashable {
     public var id: String { "\(serverEntry.lowercased())::\(userId)" }

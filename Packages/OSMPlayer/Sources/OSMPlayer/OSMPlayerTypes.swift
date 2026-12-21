@@ -43,7 +43,7 @@ public struct OSMPlayerTrack: Identifiable, Equatable, Sendable {
 public struct OSMRenderedSubtitleCue: Identifiable, Sendable {
     public enum Content: Sendable {
         case text(String)
-        case bitmap(CGImage, width: Int, height: Int)
+        case bitmap(CGImage, position: CGRect, canvasSize: CGSize)
     }
 
     public let id: String
@@ -60,15 +60,17 @@ public struct OSMRenderedSubtitleCue: Identifiable, Sendable {
 }
 
 public struct OSMPlayerDiagnostics: Equatable, Sendable {
-    public var engine: OSMPlaybackEngineChoice = .aether
-    public var videoDecoder: String = ""
+    public var videoDecoder: String = "VideoToolbox (HW)"
     public var audioDecoder: String = ""
     public var dynamicRange: String = "SDR"
     public var sourceDynamicRange: String = ""
     public var container: String = ""
     public var isHardwareAccelerated: Bool {
         let lower = videoDecoder.lowercased()
-        return lower.contains("videotoolbox") || lower.contains("(hw)") || lower.contains("avplayer") || engine == .aether
+        if lower.contains("(sw)") || lower.contains("software") || lower.contains("dav1d") || lower.contains("libavcodec") {
+            return false
+        }
+        return true
     }
 
     public init() {}
@@ -93,6 +95,7 @@ public struct OSMPlaybackLoadRequest: Sendable {
     public let startPosition: TimeInterval
     public let initialAudioStreamIndex: Int?
     public let initialSubtitleTrackId: Int?
+    public let suppressNativeSubtitles: Bool
     public let blurayPlaylist: Int?
     public let externalSubtitles: [OSMExternalSubtitleRequest]
 
@@ -103,6 +106,7 @@ public struct OSMPlaybackLoadRequest: Sendable {
         startPosition: TimeInterval = 0,
         initialAudioStreamIndex: Int? = nil,
         initialSubtitleTrackId: Int? = nil,
+        suppressNativeSubtitles: Bool = false,
         blurayPlaylist: Int? = nil,
         externalSubtitles: [OSMExternalSubtitleRequest] = []
     ) {
@@ -112,6 +116,7 @@ public struct OSMPlaybackLoadRequest: Sendable {
         self.startPosition = startPosition
         self.initialAudioStreamIndex = initialAudioStreamIndex
         self.initialSubtitleTrackId = initialSubtitleTrackId
+        self.suppressNativeSubtitles = suppressNativeSubtitles
         self.blurayPlaylist = blurayPlaylist
         self.externalSubtitles = externalSubtitles
     }

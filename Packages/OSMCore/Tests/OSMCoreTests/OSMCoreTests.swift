@@ -282,4 +282,91 @@ struct OSMCoreTests {
         )
         #expect(img?.absoluteString.contains("/api/tv/Items/item-88/Images/Primary") == true)
     }
+
+    // MARK: - 6. Real-Time Subtitle Translation Contract
+
+    @Test("Decodes SubtitleTranslation plan, encodes server_extract request, and decodes cues")
+    func subtitleTranslationContract() throws {
+        let sourceJSON = """
+        {
+          "Id": "version-7",
+          "Container": "mkv",
+          "DefaultSubtitleStreamIndex": -1,
+          "MediaStreams": [
+            {
+              "Index": 2,
+              "Type": "Subtitle",
+              "Codec": "hdmv_pgs_subtitle",
+              "Language": "eng",
+              "IsExternal": false
+            },
+            {
+              "Index": 3,
+              "Type": "Subtitle",
+              "Codec": "SubRip",
+              "Language": "chi",
+              "IsExternal": true,
+              "GeneratedSubtitleId": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+              "DeliveryUrl": "/api/tv/Videos/item-10/version-7/Subtitles/3/Stream.srt?GeneratedSubtitleId=abcdef"
+            }
+          ],
+          "SubtitleTranslation": {
+            "Key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "SourceIndex": 2,
+            "SourceOrdinal": 0,
+            "Mode": "translate",
+            "Target": "chs",
+            "IsBitmap": true,
+            "SubtitleOffsetKey": "deadbeef",
+            "SubtitleOffsetMs": 500
+          }
+        }
+        """
+        let source = try JSONDecoder().decode(OSMMediaSource.self, from: Data(sourceJSON.utf8))
+        let plan = try #require(source.subtitleTranslation)
+        #expect(plan.key == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        #expect(plan.sourceIndex == 2)
+        #expect(plan.sourceOrdinal == 0)
+        #expect(plan.isBitmap == true)
+        #expect(plan.isConvertMode == false)
+        #expect(plan.displayLabel == "实时翻译（简中）")
+        #expect(plan.subtitleOffsetMs == 500)
+        #expect(source.subtitleStreams.last?.generatedSubtitleId?.hasPrefix("abcdef") == true)
+
+        let convertPlan = OSMSubtitleTranslationPlan(key: "k1", mode: "convert", target: "cht")
+        #expect(convertPlan.isConvertMode == true)
+        #expect(convertPlan.displayLabel == "繁简转换（繁中）")
+
+        let req = OSMSubtitleTranslationRequest(key: plan.key, position: 12_345, cues: [], serverExtract: true)
+        let encoded = try JSONEncoder().encode(req)
+        let jsonObject = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(jsonObject["key"] as? String == plan.key)
+        #expect(jsonObject["position"] as? Int == 12_345)
+        #expect(jsonObject["server_extract"] as? Bool == true)
+        #expect((jsonObject["cues"] as? [Any])?.isEmpty == true)
+
+        let respJSON = """
+        {
+          "Enabled": true,
+          "Key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "Complete": false,
+          "SourceIndex": 2,
+          "SourceOrdinal": 0,
+          "Mode": "translate",
+          "Target": "chs",
+          "IsBitmap": true,
+          "Cues": [
+            { "start": 1000, "end": 3500, "text": "你好，世界。\\nHello, world.", "source": "Hello, world." }
+          ]
+        }
+        """
+        let resp = try JSONDecoder().decode(OSMSubtitleTranslationResponse.self, from: Data(respJSON.utf8))
+        #expect(resp.enabled == true)
+        #expect(resp.complete == false)
+        #expect(resp.isBitmap == true)
+        #expect(resp.cues.count == 1)
+        #expect(resp.cues[0].start == 1000)
+        #expect(resp.cues[0].end == 3500)
+        #expect(resp.cues[0].text.contains("你好"))
+    }
 }

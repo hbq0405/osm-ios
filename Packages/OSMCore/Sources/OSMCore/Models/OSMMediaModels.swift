@@ -146,20 +146,69 @@ public struct OSMChapterMarker: Sendable, Codable, Equatable, Hashable {
 
 public struct OSMSubtitleTranslationPlan: Sendable, Codable, Equatable, Hashable {
     public let key: String
+    public let sourceIndex: Int?
+    public let sourceOrdinal: Int?
     public let mode: String?
     public let target: String?
+    public let isBitmap: Bool
     public let label: String?
+    public let subtitleOffsetKey: String?
+    public let subtitleOffsetMs: Int?
 
     enum CodingKeys: String, CodingKey {
         case key = "Key"
+        case sourceIndex = "SourceIndex"
+        case sourceOrdinal = "SourceOrdinal"
         case mode = "Mode"
         case target = "Target"
+        case isBitmap = "IsBitmap"
         case label = "Label"
+        case subtitleOffsetKey = "SubtitleOffsetKey"
+        case subtitleOffsetMs = "SubtitleOffsetMs"
+    }
+
+    public init(
+        key: String,
+        sourceIndex: Int? = nil,
+        sourceOrdinal: Int? = nil,
+        mode: String? = nil,
+        target: String? = nil,
+        isBitmap: Bool = false,
+        label: String? = nil,
+        subtitleOffsetKey: String? = nil,
+        subtitleOffsetMs: Int? = nil
+    ) {
+        self.key = key
+        self.sourceIndex = sourceIndex
+        self.sourceOrdinal = sourceOrdinal
+        self.mode = mode
+        self.target = target
+        self.isBitmap = isBitmap
+        self.label = label
+        self.subtitleOffsetKey = subtitleOffsetKey
+        self.subtitleOffsetMs = subtitleOffsetMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        sourceIndex = try c.decodeIfPresent(Int.self, forKey: .sourceIndex)
+        sourceOrdinal = try c.decodeIfPresent(Int.self, forKey: .sourceOrdinal)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        target = try c.decodeIfPresent(String.self, forKey: .target)
+        isBitmap = try c.decodeIfPresent(Bool.self, forKey: .isBitmap) ?? false
+        label = try c.decodeIfPresent(String.self, forKey: .label)
+        subtitleOffsetKey = try c.decodeIfPresent(String.self, forKey: .subtitleOffsetKey)
+        subtitleOffsetMs = try c.decodeIfPresent(Int.self, forKey: .subtitleOffsetMs)
+    }
+
+    public var isConvertMode: Bool {
+        mode == "convert"
     }
 
     public var displayLabel: String {
         if let label, !label.isEmpty { return label }
-        let modeText = mode == "convert" ? "繁简转换" : "实时翻译"
+        let modeText = isConvertMode ? "繁简转换" : "实时翻译"
         let targetText = target == "cht" ? "繁中" : "简中"
         return "\(modeText)（\(targetText)）"
     }
@@ -187,6 +236,7 @@ public struct OSMMediaStream: Sendable, Codable, Equatable, Hashable, Identifiab
     public let isExternal: Bool
     public let isForced: Bool
     public let deliveryUrl: String?
+    public let generatedSubtitleId: String?
     public let subtitleOffsetKey: String?
     public let subtitleOffsetMs: Int?
 
@@ -210,6 +260,7 @@ public struct OSMMediaStream: Sendable, Codable, Equatable, Hashable, Identifiab
         case isExternal = "IsExternal"
         case isForced = "IsForced"
         case deliveryUrl = "DeliveryUrl"
+        case generatedSubtitleId = "GeneratedSubtitleId"
         case subtitleOffsetKey = "SubtitleOffsetKey"
         case subtitleOffsetMs = "SubtitleOffsetMs"
     }
@@ -235,6 +286,7 @@ public struct OSMMediaStream: Sendable, Codable, Equatable, Hashable, Identifiab
         isExternal = try c.decodeIfPresent(Bool.self, forKey: .isExternal) ?? false
         isForced = try c.decodeIfPresent(Bool.self, forKey: .isForced) ?? false
         deliveryUrl = try c.decodeIfPresent(String.self, forKey: .deliveryUrl)
+        generatedSubtitleId = try c.decodeIfPresent(String.self, forKey: .generatedSubtitleId)
         subtitleOffsetKey = try c.decodeIfPresent(String.self, forKey: .subtitleOffsetKey)
         subtitleOffsetMs = try c.decodeIfPresent(Int.self, forKey: .subtitleOffsetMs)
     }

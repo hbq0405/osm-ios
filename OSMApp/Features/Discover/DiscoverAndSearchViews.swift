@@ -64,14 +64,28 @@ struct GlobalSearchSheet: View {
                         } else {
                             LazyVGrid(columns: columns, spacing: 16) {
                                 ForEach(results) { item in
-                                    NavigationLink(value: item) {
-                                        OSMPosterCard(
-                                            item: item,
-                                            imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
-                                            accent: appState.accentColor
-                                        )
+                                    if item.type == "Audio" {
+                                        Button {
+                                            appState.play(item: item)
+                                            dismiss()
+                                        } label: {
+                                            OSMPosterCard(
+                                                item: item,
+                                                imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                                                accent: appState.accentColor
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        NavigationLink(value: item) {
+                                            OSMPosterCard(
+                                                item: item,
+                                                imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                                                accent: appState.accentColor
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                             .padding(.horizontal, 18)

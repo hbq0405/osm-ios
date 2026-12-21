@@ -1,6 +1,52 @@
 import OSMCore
 import SwiftUI
 
+/// Official OneStop Media (OSM) film-reel emblem vector (`etkn-logo.svg`).
+public struct OSMBrandReelIcon: View {
+    public let size: CGFloat
+    public let tint: Color
+
+    public init(size: CGFloat = 44, tint: Color = Color(red: 0.388, green: 0.467, blue: 0.855)) {
+        self.size = size
+        self.tint = tint
+    }
+
+    public var body: some View {
+        OSMBrandReelShape()
+            .fill(tint, style: FillStyle(eoFill: true))
+            .frame(width: size, height: size)
+            .accessibilityLabel("OneStop Media")
+    }
+}
+
+private struct OSMBrandReelShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let side = min(rect.width, rect.height)
+        let scale = side / 24.0
+        let ox = rect.minX + (rect.width - side) / 2
+        let oy = rect.minY + (rect.height - side) / 2
+
+        func circle(_ cx: CGFloat, _ cy: CGFloat, _ r: CGFloat) -> CGRect {
+            CGRect(
+                x: ox + (cx - r) * scale,
+                y: oy + (cy - r) * scale,
+                width: r * 2 * scale,
+                height: r * 2 * scale
+            )
+        }
+
+        var path = Path()
+        path.addEllipse(in: circle(12.0, 12.0, 10.5))
+        path.addEllipse(in: circle(12.0, 6.55, 2.05))
+        path.addEllipse(in: circle(17.18, 10.32, 2.05))
+        path.addEllipse(in: circle(15.20, 16.41, 2.05))
+        path.addEllipse(in: circle(8.80, 16.41, 2.05))
+        path.addEllipse(in: circle(6.82, 10.32, 2.05))
+        path.addEllipse(in: circle(12.0, 12.0, 1.15))
+        return path
+    }
+}
+
 /// Cached asynchronous artwork image view with smooth fade-in and cinema placeholder.
 public struct OSMArtworkImage: View {
     public let url: URL?
@@ -138,6 +184,124 @@ public struct OSMPosterCard: View {
             return String(year)
         }
         return item.genres?.prefix(2).joined(separator: " · ")
+    }
+}
+
+/// 16:9 Media Library card. Displays the server-generated library artwork cleanly without
+/// duplicating the title text that is already baked into the cover image, and falls back
+/// to a styled icon + title card when no artwork image is available.
+public struct OSMLibraryCard: View {
+    public let library: OSMMediaItem
+    public let imageURL: URL?
+    public let accent: Color
+    public let cornerRadius: CGFloat
+    public let showItemCountBadge: Bool
+    public let countOverride: Int?
+
+    public init(
+        library: OSMMediaItem,
+        imageURL: URL?,
+        accent: Color = OSMTheme.emerald,
+        cornerRadius: CGFloat = 16,
+        showItemCountBadge: Bool = false,
+        countOverride: Int? = nil
+    ) {
+        self.library = library
+        self.imageURL = imageURL
+        self.accent = accent
+        self.cornerRadius = cornerRadius
+        self.showItemCountBadge = showItemCountBadge
+        self.countOverride = countOverride
+    }
+
+    private var itemCount: Int? {
+        let raw = countOverride ?? library.childCount ?? library.recursiveItemCount
+        guard let raw, raw > 0 else { return nil }
+        return raw
+    }
+
+    private var iconName: String {
+        switch library.collectionType?.lowercased() {
+        case "movies": return "film"
+        case "tvshows": return "tv"
+        case "music": return "music.note"
+        case "photos": return "photo.on.rectangle.angled"
+        case "homevideos": return "video.fill"
+        case "boxsets": return "rectangle.stack"
+        default: return "folder"
+        }
+    }
+
+    public var body: some View {
+        Color.clear
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .overlay {
+                if let imageURL {
+                    AsyncImage(url: imageURL, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
+                        switch phase {
+                        case .success(let image):
+                            Color.clear
+                                .overlay {
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                }
+                                .clipped()
+                                .overlay(alignment: .bottomLeading) {
+                                    if showItemCountBadge, let count = itemCount {
+                                        Text("\(count) 项")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white.opacity(0.92))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.black.opacity(0.45), in: Capsule())
+                                            .padding(10)
+                                    }
+                                }
+                        case .failure, .empty:
+                            fallbackCard
+                        @unknown default:
+                            fallbackCard
+                        }
+                    }
+                } else {
+                    fallbackCard
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(OSMTheme.hairline, lineWidth: 0.5)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(library.name)
+    }
+
+    private var fallbackCard: some View {
+        ZStack(alignment: .bottomLeading) {
+            LinearGradient(
+                colors: [OSMTheme.surfaceRaised, OSMTheme.surface],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: iconName)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(accent)
+                    Text(library.name)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(OSMTheme.textPrimary)
+                        .lineLimit(1)
+                }
+                if showItemCountBadge, let count = itemCount {
+                    Text("\(count) 项")
+                        .font(.caption2)
+                        .foregroundStyle(OSMTheme.textSecondary)
+                }
+            }
+            .padding(12)
+        }
     }
 }
 

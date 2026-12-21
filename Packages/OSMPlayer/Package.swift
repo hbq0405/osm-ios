@@ -15,16 +15,14 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../OSMCore"),
-        .package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.84.0"),
-        .package(url: "https://github.com/mpvkit/MPVKit", from: "1.1.1")
+        .package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.84.0")
     ],
     targets: [
         .target(
             name: "OSMPlayer",
             dependencies: [
                 .product(name: "OSMCore", package: "OSMCore"),
-                .product(name: "AetherEngine", package: "AetherEngine"),
-                .product(name: "MPVKit", package: "MPVKit")
+                .product(name: "AetherEngine", package: "AetherEngine")
             ],
             path: "Sources/OSMPlayer"
         )

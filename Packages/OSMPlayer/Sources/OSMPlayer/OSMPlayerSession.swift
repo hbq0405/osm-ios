@@ -3,17 +3,18 @@ import Observation
 import OSMCore
 import SwiftUI
 
-/// Unified `@MainActor @Observable` playback coordinator managing:
-/// - Hot-swapping between **AetherEngine** (default VideoToolbox + native Dolby Vision/HDR + ISO)
-///   and **MPVKit** (`libmpv` + `videotoolbox` + `libass` for complex anime ASS subtitles)
+/// Unified `@MainActor @Observable` playback coordinator powered by **AetherEngine**
+/// (VideoToolbox HW decode + native Dolby Vision/HDR + Dolby Atmos + Blu-ray ISO).
+///
+/// Manages:
 /// - 115 302 User-Agent pinning via `OSMClientIdentity`
 /// - OSM chapter skip regions (Intro / Commercial / Credits / Preview) with auto-skip & button modes
 /// - `etkn-tv` per-season audio track ordinal locking
-/// - Server playback start / progress / stop reporting + next-episode prewarming
+/// - Live subtitle translation + danmaku overlay coordination
+/// - Server playback start / progress / stop reporting
 @MainActor
 @Observable
-public final class DualEnginePlayerSession {
-    public private(set) var activeEngine: OSMPlaybackEngineChoice = .aether
+public final class OSMPlayerSession {
     public private(set) var status: OSMPlaybackStatus = .idle
     public private(set) var currentTime: TimeInterval = 0
     public private(set) var duration: TimeInterval = 0
@@ -30,6 +31,20 @@ public final class DualEnginePlayerSession {
     public private(set) var subtitleTracks: [OSMPlayerTrack] = []
     public private(set) var activeSubtitleTrackId: Int?
     public private(set) var subtitleCues: [OSMRenderedSubtitleCue] = []
+    public private(set) var videoPresentationSize: CGSize = .zero
+
+    public private(set) var subtitleTranslationPlan: OSMSubtitleTranslationPlan?
+    public private(set) var isSubtitleTranslationAvailable: Bool = false
+    public private(set) var isSubtitleTranslationActive: Bool = false
+    public private(set) var subtitleTranslationLabel: String?
+    public private(set) var subtitleTranslationNotice: String?
+    public private(set) var subtitleTranslationCueCount: Int = 0
+    public private(set) var subtitleTranslationComplete: Bool = false
+    public private(set) var translatedSubtitleCues: [OSMRenderedSubtitleCue] = []
+
+    public var displayedSubtitleCues: [OSMRenderedSubtitleCue] {
+        isSubtitleTranslationActive ? translatedSubtitleCues : subtitleCues
+    }
 
     public private(set) var chapterLayout = OSMChapterLayout(intro: nil, commercials: [], tail: nil)
     public private(set) var activeSkipRegion: OSMSkipRegion?
@@ -42,63 +57,63 @@ public final class DualEnginePlayerSession {
     public var subtitleOffsetSeconds: TimeInterval = 0
 
     public let aetherBackend: AetherPlayerBackend?
-    public let mpvBackend: MPVPlayerBackend
 
+    private let subtitleTranslation = OSMSubtitleTranslationController()
     private var api: OSMAPIClient?
     private var prefs: OSMPlaybackPreferencesStore?
-    private var lastLoadedRequest: OSMPlaybackLoadRequest?
     private var lastProgressReportDate: Date = .distantPast
     private var autoSkippedKeys: Set<String> = []
 
     public init() {
         self.aetherBackend = try? AetherPlayerBackend()
-        self.mpvBackend = MPVPlayerBackend()
         wireCallbacks()
     }
 
+    private func syncSubtitleTranslationState() {
+        subtitleTranslationPlan = subtitleTranslation.plan
+        isSubtitleTranslationAvailable = subtitleTranslation.isAvailable
+        isSubtitleTranslationActive = subtitleTranslation.isActive
+        subtitleTranslationLabel = subtitleTranslation.label
+        subtitleTranslationNotice = subtitleTranslation.statusNotice
+        subtitleTranslationCueCount = subtitleTranslation.cueCount
+        subtitleTranslationComplete = subtitleTranslation.isComplete
+        translatedSubtitleCues = subtitleTranslation.renderedCues
+    }
+
     private func wireCallbacks() {
-        aetherBackend?.onStatusChange = { [weak self] newStatus in
-            guard let self, self.activeEngine == .aether else { return }
-            self.handleStatusUpdate(newStatus)
-        }
-        aetherBackend?.onTimeChange = { [weak self] time, dur in
-            guard let self, self.activeEngine == .aether else { return }
-            self.handleTimeUpdate(time: time, duration: dur)
-        }
-        aetherBackend?.onDiagnosticsChange = { [weak self] diag in
-            guard let self, self.activeEngine == .aether else { return }
-            self.diagnostics = diag
-        }
-        aetherBackend?.onTracksChange = { [weak self] audios, activeA, subs, activeS in
-            guard let self, self.activeEngine == .aether else { return }
-            self.audioTracks = audios
-            self.activeAudioTrackId = activeA
-            self.subtitleTracks = subs
-            self.activeSubtitleTrackId = activeS
-        }
-        aetherBackend?.onSubtitleCuesChange = { [weak self] cues in
-            guard let self, self.activeEngine == .aether else { return }
-            self.subtitleCues = cues
+        subtitleTranslation.onStateChange = { [weak self] in
+            self?.syncSubtitleTranslationState()
         }
 
-        mpvBackend.onStatusChange = { [weak self] newStatus in
-            guard let self, self.activeEngine == .mpv else { return }
-            self.handleStatusUpdate(newStatus)
+        aetherBackend?.onStatusChange = { [weak self] newStatus in
+            self?.handleStatusUpdate(newStatus)
         }
-        mpvBackend.onTimeChange = { [weak self] time, dur in
-            guard let self, self.activeEngine == .mpv else { return }
-            self.handleTimeUpdate(time: time, duration: dur)
+        aetherBackend?.onTimeChange = { [weak self] time, dur in
+            self?.handleTimeUpdate(time: time, duration: dur)
         }
-        mpvBackend.onDiagnosticsChange = { [weak self] diag in
-            guard let self, self.activeEngine == .mpv else { return }
-            self.diagnostics = diag
+        aetherBackend?.onDiagnosticsChange = { [weak self] diag in
+            self?.diagnostics = diag
         }
-        mpvBackend.onTracksChange = { [weak self] audios, activeA, subs, activeS in
-            guard let self, self.activeEngine == .mpv else { return }
+        aetherBackend?.onTracksChange = { [weak self] audios, activeA, subs, activeS in
+            guard let self else { return }
             self.audioTracks = audios
             self.activeAudioTrackId = activeA
             self.subtitleTracks = subs
-            self.activeSubtitleTrackId = activeS
+            if self.isSubtitleTranslationActive {
+                if activeS != nil {
+                    self.aetherBackend?.selectSubtitleTrack(id: nil)
+                }
+                self.activeSubtitleTrackId = nil
+            } else {
+                self.activeSubtitleTrackId = activeS
+            }
+        }
+        aetherBackend?.onSubtitleCuesChange = { [weak self] cues in
+            self?.subtitleCues = cues
+        }
+        aetherBackend?.onVideoSizeChange = { [weak self] size in
+            guard let self, size.width > 0, size.height > 0 else { return }
+            self.videoPresentationSize = size
         }
     }
 
@@ -120,10 +135,15 @@ public final class DualEnginePlayerSession {
         self.autoSkippedKeys = []
         self.danmakuComments = []
         self.subtitleCues = []
+        self.subtitleOffsetSeconds = 0
         self.activeSkipRegion = nil
+        self.subtitleTranslation.reset()
 
-        let chosenEngine = await prefs.preferredEngine()
-        self.activeEngine = (chosenEngine == .aether && aetherBackend == nil) ? .mpv : chosenEngine
+        guard let aether = aetherBackend else {
+            self.status = .failed("播放器硬解引擎初始化失败")
+            return
+        }
+
         self.skipMode = await prefs.skipMode()
 
         do {
@@ -137,6 +157,11 @@ public final class DualEnginePlayerSession {
                 return
             }
             self.activeSource = source
+            if let v = source.videoStream, let w = v.width, let h = v.height, w > 0, h > 0 {
+                self.videoPresentationSize = CGSize(width: CGFloat(w), height: CGFloat(h))
+            } else {
+                self.videoPresentationSize = .zero
+            }
 
             let endpoint = try await api.currentEndpoint()
             let token = await api.accessToken
@@ -170,21 +195,40 @@ public final class DualEnginePlayerSession {
 
             let startPos = startFromBeginning ? 0 : item.resumePositionSeconds
             let headers = api.identity.headers(token: token)
+            let translationPlan = source.subtitleTranslation
+            let hasDefaultSubtitle = (source.defaultSubtitleStreamIndex ?? -1) >= 0
+            let autoEnableTranslation = (translationPlan != nil && !(translationPlan?.key.isEmpty ?? true) && !hasDefaultSubtitle)
+            if autoEnableTranslation, let savedOffsetMs = translationPlan?.subtitleOffsetMs {
+                self.subtitleOffsetSeconds = Double(savedOffsetMs) / 1000.0
+            }
+
             let request = OSMPlaybackLoadRequest(
                 url: streamURL,
                 httpHeaders: headers,
                 userAgent: api.identity.userAgent,
                 startPosition: startPos,
                 initialAudioStreamIndex: audioPick.streamIndex,
-                initialSubtitleTrackId: source.defaultSubtitleStreamIndex,
+                initialSubtitleTrackId: autoEnableTranslation ? nil : source.defaultSubtitleStreamIndex,
+                suppressNativeSubtitles: autoEnableTranslation,
                 blurayPlaylist: source.blurayPlaylist,
                 externalSubtitles: externalSubs
             )
-            self.lastLoadedRequest = request
 
             let chapters = source.chapters ?? item.chapters ?? []
             let approxDuration = Double(source.runTimeTicks ?? item.runTimeTicks ?? 0) / 10_000_000.0
             self.chapterLayout = OSMChapterLayout.resolve(chapters: chapters, duration: approxDuration)
+
+            // Attach live subtitle translation so server starts preparing the initial window in parallel with video buffering
+            self.subtitleTranslation.attach(
+                api: api,
+                itemId: item.id,
+                mediaSourceId: source.id,
+                playSessionId: playbackInfo.playSessionId,
+                plan: translationPlan,
+                autoEnable: autoEnableTranslation,
+                initialPositionSeconds: startPos,
+                initialOffsetSeconds: self.subtitleOffsetSeconds
+            )
 
             // Fetch danmaku in background without delaying first frame
             Task { [weak self] in
@@ -195,7 +239,7 @@ public final class DualEnginePlayerSession {
                 }
             }
 
-            try await startActiveEngine(with: request)
+            try await aether.load(request)
             await reportStart()
         } catch is CancellationError {
             // Navigation superseded this load; do not surface as failure.
@@ -204,72 +248,17 @@ public final class DualEnginePlayerSession {
         }
     }
 
-    private func startActiveEngine(with request: OSMPlaybackLoadRequest) async throws {
-        switch activeEngine {
-        case .aether, .hls:
-            mpvBackend.stop()
-            guard let aether = aetherBackend else {
-                activeEngine = .mpv
-                mpvBackend.load(request)
-                return
-            }
-            try await aether.load(request)
-        case .mpv:
-            aetherBackend?.stop()
-            subtitleCues = []
-            mpvBackend.load(request)
-        }
-    }
-
-    /// Hot-switches between AetherEngine and MPVKit while preserving the exact current timestamp.
-    public func switchEngine(to target: OSMPlaybackEngineChoice) async {
-        guard target != activeEngine, let baseReq = lastLoadedRequest else { return }
-        let resumeAt = currentTime
-        aetherBackend?.stop()
-        mpvBackend.stop()
-        activeEngine = target
-        status = .loading
-
-        if let prefs {
-            await prefs.setPreferredEngine(target)
-        }
-
-        let updated = OSMPlaybackLoadRequest(
-            url: baseReq.url,
-            httpHeaders: baseReq.httpHeaders,
-            userAgent: baseReq.userAgent,
-            startPosition: resumeAt,
-            initialAudioStreamIndex: activeAudioTrackId ?? baseReq.initialAudioStreamIndex,
-            initialSubtitleTrackId: activeSubtitleTrackId ?? baseReq.initialSubtitleTrackId,
-            blurayPlaylist: baseReq.blurayPlaylist,
-            externalSubtitles: baseReq.externalSubtitles
-        )
-        self.lastLoadedRequest = updated
-        do {
-            try await startActiveEngine(with: updated)
-        } catch is CancellationError {
-            return
-        } catch {
-            status = .failed(error.localizedDescription)
-        }
-    }
-
     // MARK: - Transport Controls
 
     public func togglePlayPause() {
-        switch activeEngine {
-        case .aether, .hls: aetherBackend?.togglePlayPause()
-        case .mpv: mpvBackend.togglePlayPause()
-        }
+        aetherBackend?.togglePlayPause()
     }
 
     public func seek(to seconds: TimeInterval) async {
         let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
         currentTime = clamped
-        switch activeEngine {
-        case .aether, .hls: await aetherBackend?.seek(to: clamped)
-        case .mpv: mpvBackend.seek(to: clamped)
-        }
+        subtitleTranslation.notifySeek(to: clamped)
+        await aetherBackend?.seek(to: clamped)
     }
 
     public func seekRelative(_ delta: TimeInterval) async {
@@ -278,17 +267,11 @@ public final class DualEnginePlayerSession {
 
     public func setRate(_ rate: Float) {
         playbackRate = rate
-        switch activeEngine {
-        case .aether, .hls: aetherBackend?.setRate(rate)
-        case .mpv: mpvBackend.setRate(rate)
-        }
+        aetherBackend?.setRate(rate)
     }
 
     public func selectAudioTrack(id: Int) {
-        switch activeEngine {
-        case .aether, .hls: aetherBackend?.selectAudioTrack(id: id)
-        case .mpv: mpvBackend.selectAudioTrack(id: id)
-        }
+        aetherBackend?.selectAudioTrack(id: id)
         // Save per-season audio ordinal lock (`etkn-tv` behavior)
         if let item, let seriesId = item.seriesId, let season = item.parentIndexNumber,
            let ordinal = audioTracks.firstIndex(where: { $0.id == id }),
@@ -297,18 +280,26 @@ public final class DualEnginePlayerSession {
         }
     }
 
+    public func enableSubtitleTranslation() {
+        guard subtitleTranslation.isAvailable else { return }
+        aetherBackend?.selectSubtitleTrack(id: nil)
+        activeSubtitleTrackId = nil
+        subtitleTranslation.setEnabled(true)
+        subtitleTranslation.updatePlaybackPosition(currentTime: currentTime, offsetSeconds: subtitleOffsetSeconds)
+    }
+
     public func selectSubtitleTrack(id: Int?) {
-        switch activeEngine {
-        case .aether, .hls: aetherBackend?.selectSubtitleTrack(id: id)
-        case .mpv: mpvBackend.selectSubtitleTrack(id: id)
-        }
+        subtitleTranslation.setEnabled(false)
+        aetherBackend?.selectSubtitleTrack(id: id)
     }
 
     public func adjustSubtitleOffset(deltaSeconds: TimeInterval) {
         subtitleOffsetSeconds += deltaSeconds
-        if activeEngine == .mpv {
-            mpvBackend.setSubtitleDelay(subtitleOffsetSeconds)
-        }
+        subtitleTranslation.notifyOffsetChanged(subtitleOffsetSeconds)
+    }
+
+    public func setSubtitleScale(_ scale: Double) {
+        subtitleScale = max(0.6, min(1.8, scale))
     }
 
     public func skipActiveSegment() async {
@@ -332,9 +323,11 @@ public final class DualEnginePlayerSession {
         let sessionId = playSessionId
         let pos = currentTime
         let apiClient = api
+        let reportedAudio = activeAudioTrackId
+        let reportedSubtitle: Int? = isSubtitleTranslationActive ? -2 : activeSubtitleTrackId
 
+        subtitleTranslation.reset()
         aetherBackend?.stop()
-        mpvBackend.stop()
         status = .idle
         activeSkipRegion = nil
         subtitleCues = []
@@ -347,8 +340,8 @@ public final class DualEnginePlayerSession {
                     playSessionId: sessionId,
                     positionSeconds: pos,
                     isPaused: true,
-                    audioStreamIndex: activeAudioTrackId,
-                    subtitleStreamIndex: activeSubtitleTrackId
+                    audioStreamIndex: reportedAudio,
+                    subtitleStreamIndex: reportedSubtitle
                 )
             )
         }
@@ -374,6 +367,11 @@ public final class DualEnginePlayerSession {
                 self.chapterLayout = OSMChapterLayout.resolve(chapters: chapters, duration: duration)
             }
         }
+
+        subtitleTranslation.updatePlaybackPosition(
+            currentTime: time,
+            offsetSeconds: subtitleOffsetSeconds
+        )
 
         // Evaluate Intro / Commercial / Credits / Preview skip region
         if skipMode != .disabled, duration > 0 {
@@ -407,7 +405,7 @@ public final class DualEnginePlayerSession {
                 positionSeconds: currentTime,
                 isPaused: false,
                 audioStreamIndex: activeAudioTrackId,
-                subtitleStreamIndex: activeSubtitleTrackId
+                subtitleStreamIndex: isSubtitleTranslationActive ? -2 : activeSubtitleTrackId
             )
         )
     }
@@ -424,7 +422,7 @@ public final class DualEnginePlayerSession {
                 positionSeconds: currentTime,
                 isPaused: !status.isPlaying,
                 audioStreamIndex: activeAudioTrackId,
-                subtitleStreamIndex: activeSubtitleTrackId
+                subtitleStreamIndex: isSubtitleTranslationActive ? -2 : activeSubtitleTrackId
             )
         )
     }

@@ -29,15 +29,6 @@
       }
     },
     {
-      "identity" : "mpvkit",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/mpvkit/MPVKit",
-      "state" : {
-        "revision" : "a92e5605ec66108cb9d11ec8e5d9165feba0b255",
-        "version" : "1.1.1"
-      }
-    },
-    {
       "identity" : "smbclient",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/kishikawakatsumi/SMBClient",

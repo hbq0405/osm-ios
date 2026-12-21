@@ -6,9 +6,115 @@ struct LibraryNavTarget: Hashable {
     let library: OSMMediaItem
 }
 
+/// Routes a media library to the appropriate native browser based on its type:
+/// - `library-group-*` / `sourceType == "group"` -> `LibraryGroupView` (child libraries grid)
+/// - `music` -> `MusicLibraryView` (Albums, Artists, Songs, Playlists, MV, Folders)
+/// - `photos` -> `OSMPhotosLibraryView` (Photo Wall, Timeline, People, Places, Semantic Search, Lightbox)
+/// - `homevideos` -> `PhotoAndVideoLibraryView` (Home Video grid + Folders)
+/// - movies / tvshows / boxsets / mixed -> `LibraryItemsView`
+struct LibraryDestinationView: View {
+    let library: OSMMediaItem
+
+    var body: some View {
+        if library.id.hasPrefix("library-group-") || library.sourceType?.lowercased() == "group" {
+            LibraryGroupView(group: library)
+        } else {
+            switch library.collectionType?.lowercased() {
+            case "music":
+                MusicLibraryView(library: library)
+            case "photos":
+                OSMPhotosLibraryView(library: library)
+            case "homevideos":
+                PhotoAndVideoLibraryView(library: library)
+            default:
+                LibraryItemsView(library: library)
+            }
+        }
+    }
+}
+
+/// Displays child libraries belonging to an OSM Media Library Group (`library-group-*`),
+/// such as `我爱我家` -> `家庭照片`, `榜单`, etc.
+struct LibraryGroupView: View {
+    @Environment(OSMAppState.self) private var appState
+    let group: OSMMediaItem
+
+    @State private var children: [OSMMediaItem] = []
+    @State private var photoCounts: [String: Int] = [:]
+    @State private var isLoading = true
+
+    private let gridColumns = [GridItem(.adaptive(minimum: 155, maximum: 260), spacing: 14)]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if isLoading && children.isEmpty {
+                    ProgressView().tint(appState.accentColor)
+                        .frame(maxWidth: .infinity, minHeight: 180)
+                } else if children.isEmpty {
+                    ContentUnavailableView("分组内暂无媒体库", systemImage: "square.stack.3d.up")
+                        .padding(.top, 48)
+                } else {
+                    LazyVGrid(columns: gridColumns, spacing: 14) {
+                        ForEach(children) { child in
+                            NavigationLink(value: LibraryNavTarget(library: child)) {
+                                OSMLibraryCard(
+                                    library: child,
+                                    imageURL: appState.imageURL(for: child, type: "Primary", maxWidth: 640),
+                                    accent: appState.accentColor,
+                                    cornerRadius: 18,
+                                    showItemCountBadge: true,
+                                    countOverride: photoCounts[child.id]
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                }
+            }
+            .padding(.top, 12)
+            .padding(.bottom, appState.musicPlayer.currentTrack != nil ? 170 : 108)
+        }
+        .navigationTitle(group.name)
+        .refreshable { await load() }
+        .task { await load() }
+        .onChange(of: appState.homeRefreshRevision) { _, _ in
+            Task { await load() }
+        }
+    }
+
+    private func load() async {
+        guard let api = appState.api else { return }
+        isLoading = true
+        defer { isLoading = false }
+        if let page = try? await api.fetchLibraryItems(
+            parentId: group.id,
+            sortBy: "SortName",
+            sortOrder: "Ascending",
+            limit: 60,
+            recursive: false
+        ) {
+            children = page.items
+            await loadPhotoLibraryCounts(for: page.items, api: api)
+        }
+    }
+
+    private func loadPhotoLibraryCounts(for libs: [OSMMediaItem], api: OSMAPIClient) async {
+        for lib in libs where lib.collectionType?.lowercased() == "photos" {
+            if let numId = OSMAPIClient.numericLibraryId(from: lib.id),
+               let page = try? await api.fetchPhotos(libraryId: numId, start: 0, limit: 1),
+               page.total > 0 {
+                photoCounts[lib.id] = page.total
+            }
+        }
+    }
+}
+
 struct LibraryOverviewView: View {
     @Environment(OSMAppState.self) private var appState
     @State private var libraries: [OSMMediaItem] = []
+    @State private var photoCounts: [String: Int] = [:]
     @State private var favorites: [OSMMediaItem] = []
     @State private var isLoading = true
 
@@ -24,30 +130,14 @@ struct LibraryOverviewView: View {
                     LazyVGrid(columns: gridColumns, spacing: 14) {
                         ForEach(libraries) { lib in
                             NavigationLink(value: LibraryNavTarget(library: lib)) {
-                                ZStack(alignment: .bottomLeading) {
-                                    OSMArtworkImage(
-                                        url: appState.imageURL(for: lib, type: "Primary", maxWidth: 640),
-                                        aspectRatio: 16.0 / 9.0,
-                                        cornerRadius: 18
-                                    )
-                                    LinearGradient(
-                                        colors: [.clear, .black.opacity(0.82)],
-                                        startPoint: .center,
-                                        endPoint: .bottom
-                                    )
-                                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(lib.name)
-                                            .font(.headline.weight(.bold))
-                                            .foregroundStyle(.white)
-                                        if let count = lib.childCount ?? lib.recursiveItemCount {
-                                            Text("\(count) 项")
-                                                .font(.caption)
-                                                .foregroundStyle(.white.opacity(0.78))
-                                        }
-                                    }
-                                    .padding(12)
-                                }
+                                OSMLibraryCard(
+                                    library: lib,
+                                    imageURL: appState.imageURL(for: lib, type: "Primary", maxWidth: 640),
+                                    accent: appState.accentColor,
+                                    cornerRadius: 18,
+                                    showItemCountBadge: true,
+                                    countOverride: photoCounts[lib.id]
+                                )
                             }
                             .buttonStyle(.plain)
                         }
@@ -65,15 +155,29 @@ struct LibraryOverviewView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(spacing: 13) {
                                 ForEach(favorites) { item in
-                                    NavigationLink(value: item) {
-                                        OSMPosterCard(
-                                            item: item,
-                                            imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
-                                            accent: appState.accentColor
-                                        )
-                                        .frame(width: 124)
+                                    if item.type == "Audio" {
+                                        Button {
+                                            appState.play(item: item)
+                                        } label: {
+                                            OSMPosterCard(
+                                                item: item,
+                                                imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                                                accent: appState.accentColor
+                                            )
+                                            .frame(width: 124)
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        NavigationLink(value: item) {
+                                            OSMPosterCard(
+                                                item: item,
+                                                imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                                                accent: appState.accentColor
+                                            )
+                                            .frame(width: 124)
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                             .padding(.horizontal, 18)
@@ -82,18 +186,21 @@ struct LibraryOverviewView: View {
                 }
             }
             .padding(.top, 12)
-            .padding(.bottom, 108)
+            .padding(.bottom, appState.musicPlayer.currentTrack != nil ? 170 : 108)
         }
         .background(Color.clear)
         .navigationTitle("媒体库")
         .navigationDestination(for: LibraryNavTarget.self) { target in
-            LibraryItemsView(library: target.library)
+            LibraryDestinationView(library: target.library)
         }
         .navigationDestination(for: OSMMediaItem.self) { item in
             MediaDetailView(itemId: item.id, initialItem: item)
         }
         .refreshable { await load() }
         .task { await load() }
+        .onChange(of: appState.homeRefreshRevision) { _, _ in
+            Task { await load() }
+        }
     }
 
     private func load() async {
@@ -102,8 +209,16 @@ struct LibraryOverviewView: View {
         defer { isLoading = false }
         async let libs = api.fetchLibraryViews()
         async let favs = api.fetchFavoriteItems(limit: 20)
-        libraries = (try? await libs) ?? []
+        let loadedLibraries = (try? await libs) ?? []
+        libraries = loadedLibraries
         favorites = (try? await favs)?.items ?? []
+        for lib in loadedLibraries where lib.collectionType?.lowercased() == "photos" {
+            if let numId = OSMAPIClient.numericLibraryId(from: lib.id),
+               let page = try? await api.fetchPhotos(libraryId: numId, start: 0, limit: 1),
+               page.total > 0 {
+                photoCounts[lib.id] = page.total
+            }
+        }
     }
 }
 
@@ -194,14 +309,29 @@ struct LibraryItemsView: View {
 
                 LazyVGrid(columns: columns, spacing: 16) {
                     ForEach(items) { item in
-                        NavigationLink(value: item) {
-                            OSMPosterCard(
-                                item: item,
-                                imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
-                                accent: appState.accentColor
-                            )
+                        Group {
+                            if item.type == "Audio" {
+                                Button {
+                                    appState.play(item: item)
+                                } label: {
+                                    OSMPosterCard(
+                                        item: item,
+                                        imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                                        accent: appState.accentColor
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                NavigationLink(value: item) {
+                                    OSMPosterCard(
+                                        item: item,
+                                        imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                                        accent: appState.accentColor
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .buttonStyle(.plain)
                         .onAppear {
                             if item.id == items.last?.id, hasMore, !isLoading {
                                 Task { await reload(reset: false) }
@@ -218,7 +348,7 @@ struct LibraryItemsView: View {
                 }
             }
             .padding(.top, 8)
-            .padding(.bottom, 108)
+            .padding(.bottom, appState.musicPlayer.currentTrack != nil ? 170 : 108)
         }
         .navigationTitle(library.name)
         .navigationSubtitleCompat(totalCount > 0 ? "\(totalCount) 项" : nil)

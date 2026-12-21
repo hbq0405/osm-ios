@@ -4,9 +4,8 @@ OneStop Media（OSM）官方原生 iOS / iPadOS 客户端，基于 **Swift 6 + S
 
 ## 核心特性
 
-### 1. 双引擎原生硬解播放（`OSMPlayer`）
-- **主力引擎 — AetherEngine（默认）**：基于 FFmpeg 解复用 + Apple **VideoToolbox 硬件解码**（H.264 / HEVC Main10 / AV1）与 `dav1d` 兜底，支持原生 **HDR10 / HLG / Dolby Vision** 直出、Dolby Atmos、蓝光 `.iso`（读取 OSM `BlurayPlaylist`），以及外挂/内封文本与 PGS 图形字幕。
-- **可选字幕内核 — MPVKit（`libmpv`）**：播放器顶部支持**一键热切换**至 `libmpv + hwdec=videotoolbox + libass`，满足高复杂度动漫 ASS 特效字幕与冷门容器需求。
+### 1. 原生硬解播放（`OSMPlayer`）
+- **核心引擎 — AetherEngine**：基于 FFmpeg 解复用 + Apple **VideoToolbox 硬件解码**（H.264 / HEVC Main10 / AV1）与 `dav1d` 兜底，支持原生 **HDR10 / HLG / Dolby Vision** 直出、Dolby Atmos、蓝光 `.iso`（读取 OSM `BlurayPlaylist`），以及外挂/内封文本与 PGS 图形字幕。
 - **115 直链 302 零转码适配**：统一客户端 `User-Agent` 全程跟随 302 重定向透传，同时 `X-Emby-Token` 严格仅发往 OSM 源站不外泄。
 - **完整 OSM 独家播控能力**：
   - 片头 / 广告贴片 / 下集预告 / 片尾彩色进度区间与一键/自动跳过
@@ -34,7 +33,7 @@ OneStop Media（OSM）官方原生 iOS / iPadOS 客户端，基于 **Swift 6 + S
 ├── Packages/
 │   ├── OSMCore/                 # 纯 Swift 网络、协议模型、Keychain、SSE、路由与单元测试
 │   ├── OSMDesignSystem/         # 翡翠玻璃主题色板、海报/续播/Bento 组件
-│   └── OSMPlayer/               # AetherEngine + MPVKit 双硬解后端、弹幕与字幕层
+│   └── OSMPlayer/               # AetherEngine 硬解后端、弹幕、字幕层与实时翻译
 ├── OSMApp/                      # SwiftUI 主应用（首页、媒体库、详情、全屏播放器、探索、管理）
 └── scripts/
     └── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）

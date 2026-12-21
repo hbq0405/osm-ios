@@ -11,7 +11,7 @@ public struct OSMDanmakuConfig: Equatable, Sendable {
     public init() {}
 }
 
-/// High-frame-rate SwiftUI `Canvas` danmaku renderer layered cleanly over both Aether & MPV surfaces.
+/// High-frame-rate SwiftUI `Canvas` danmaku renderer layered cleanly over the Aether video surface.
 public struct OSMDanmakuOverlayView: View {
     public let comments: [OSMDanmakuComment]
     public let currentTime: TimeInterval
