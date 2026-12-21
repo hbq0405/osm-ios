@@ -1,0 +1,183 @@
+import Foundation
+
+public enum OSMPlaybackAddressError: LocalizedError, Sendable, Equatable {
+    case missingDirectURL
+    case invalidAddress
+    case crossOriginStreamRejected
+    case crossOriginSubtitleRejected
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingDirectURL:
+            return "服务器未返回可播放流地址"
+        case .invalidAddress:
+            return "服务器返回了无效播放地址"
+        case .crossOriginStreamRejected:
+            return "播放地址与当前服务器不同源，已拦截"
+        case .crossOriginSubtitleRejected:
+            return "字幕地址不属于当前服务器"
+        }
+    }
+}
+
+/// Faithful Swift port of `etkn-tv`'s `PlaybackAddress.java` plus OSM web image/subtitle URL builders.
+public enum OSMPlaybackAddressResolver {
+    public static func resolveStreamURL(
+        source: OSMMediaSource,
+        serverBaseURL: String,
+        token: String,
+        userId: String
+    ) throws -> URL {
+        let normalizedServer = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        guard let serverURL = URL(string: normalizedServer) else {
+            throw OSMPlaybackAddressError.invalidAddress
+        }
+
+        let rawCandidate: String
+        if source.isISO, let path = source.path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            rawCandidate = path
+        } else if let direct = source.directStreamUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+            rawCandidate = direct
+        } else {
+            throw OSMPlaybackAddressError.missingDirectURL
+        }
+
+        let fullString: String
+        if rawCandidate.hasPrefix("/") {
+            fullString = normalizedServer + rawCandidate
+        } else if rawCandidate.lowercased().hasPrefix("http://") || rawCandidate.lowercased().hasPrefix("https://") {
+            fullString = rawCandidate
+        } else {
+            fullString = normalizedServer + "/" + rawCandidate
+        }
+
+        guard let resolved = URL(string: fullString),
+              let scheme = resolved.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            throw OSMPlaybackAddressError.invalidAddress
+        }
+
+        if !source.isISO && !OSMURLNormalizer.sameOrigin(resolved, serverURL) {
+            throw OSMPlaybackAddressError.crossOriginStreamRejected
+        }
+
+        if source.isISO && OSMURLNormalizer.sameOrigin(resolved, serverURL) {
+            var components = URLComponents(url: resolved, resolvingAgainstBaseURL: false)
+            var queryItems = components?.queryItems ?? []
+            if !token.isEmpty && !queryItems.contains(where: { $0.name == "X-Emby-Token" }) {
+                queryItems.append(URLQueryItem(name: "X-Emby-Token", value: token))
+            }
+            if !userId.isEmpty && !queryItems.contains(where: { $0.name == "UserId" }) {
+                queryItems.append(URLQueryItem(name: "UserId", value: userId))
+            }
+            components?.queryItems = queryItems
+            if let finalURL = components?.url {
+                return finalURL
+            }
+        }
+        return resolved
+    }
+
+    public static func resolveSubtitleURL(
+        rawPath: String,
+        serverBaseURL: String,
+        token: String
+    ) throws -> URL {
+        let normalizedServer = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        guard let serverURL = URL(string: normalizedServer) else {
+            throw OSMPlaybackAddressError.invalidAddress
+        }
+        let fullString: String
+        if rawPath.hasPrefix("/") {
+            fullString = normalizedServer + rawPath
+        } else if rawPath.lowercased().hasPrefix("http://") || rawPath.lowercased().hasPrefix("https://") {
+            fullString = rawPath
+        } else {
+            fullString = normalizedServer + "/" + rawPath
+        }
+        guard let url = URL(string: fullString), OSMURLNormalizer.sameOrigin(url, serverURL) else {
+            throw OSMPlaybackAddressError.crossOriginSubtitleRejected
+        }
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw OSMPlaybackAddressError.invalidAddress
+        }
+        var items = (components.queryItems ?? []).filter { $0.name != "UserId" && $0.name != "X-Emby-Token" }
+        if !token.isEmpty {
+            items.append(URLQueryItem(name: "X-Emby-Token", value: token))
+        }
+        components.queryItems = items
+        guard let finalURL = components.url else {
+            throw OSMPlaybackAddressError.invalidAddress
+        }
+        return finalURL
+    }
+
+    public static func imageURL(
+        serverBaseURL: String,
+        token: String,
+        item: OSMMediaItem,
+        type: String = "Primary",
+        maxWidth: Int = 480
+    ) -> URL? {
+        let base = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        if type == "Primary", item.type == "Audio", let hash = item.artworkHash, !hash.isEmpty {
+            var comps = URLComponents(string: "\(base)/api/image_proxy")
+            comps?.queryItems = [
+                URLQueryItem(name: "cache", value: hash),
+                URLQueryItem(name: "maxWidth", value: String(maxWidth))
+            ]
+            return comps?.url
+        }
+
+        let targetId: String
+        let tag: String?
+        if type == "Backdrop" {
+            if let direct = item.backdropImageTags?.first, !direct.isEmpty {
+                targetId = item.id
+                tag = direct
+            } else if let parentId = item.parentBackdropItemId,
+                      let parentTag = item.parentBackdropImageTags?.first, !parentTag.isEmpty {
+                targetId = parentId
+                tag = parentTag
+            } else {
+                targetId = item.id
+                tag = item.imageTags?["Backdrop"]
+            }
+        } else {
+            targetId = item.id
+            tag = item.imageTags?[type] ?? (type == "Primary" ? item.primaryImageTag : nil)
+        }
+
+        guard let tag, !tag.isEmpty else { return nil }
+        let encodedId = targetId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetId
+        var comps = URLComponents(string: "\(base)/api/tv/Items/\(encodedId)/Images/\(type)")
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "tag", value: tag),
+            URLQueryItem(name: "maxWidth", value: String(maxWidth)),
+            URLQueryItem(name: "quality", value: "90")
+        ]
+        if !token.isEmpty {
+            query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+        }
+        comps?.queryItems = query
+        return comps?.url
+    }
+
+    public static func userAvatarURL(
+        serverBaseURL: String,
+        token: String,
+        userId: String,
+        imageTag: String?
+    ) -> URL? {
+        guard let imageTag, !imageTag.isEmpty else { return nil }
+        let base = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        let encodedId = userId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userId
+        var comps = URLComponents(string: "\(base)/api/tv/Users/\(encodedId)/Images/Primary")
+        var query = [URLQueryItem(name: "tag", value: imageTag)]
+        if !token.isEmpty {
+            query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+        }
+        comps?.queryItems = query
+        return comps?.url
+    }
+}

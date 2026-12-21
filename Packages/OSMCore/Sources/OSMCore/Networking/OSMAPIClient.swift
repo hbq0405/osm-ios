@@ -1,0 +1,540 @@
+import Foundation
+
+public enum OSMAPIError: LocalizedError, Sendable, Equatable {
+    case invalidURL(String)
+    case unauthorized(String)
+    case forbidden(String)
+    case httpError(statusCode: Int, message: String)
+    case decodingError(String)
+    case transportError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL(let url):
+            return "无效的请求地址：\(url)"
+        case .unauthorized(let msg):
+            return msg.isEmpty ? "登录已失效，请重新登录" : msg
+        case .forbidden(let msg):
+            return msg.isEmpty ? "当前账号没有权限执行该操作" : msg
+        case .httpError(let code, let msg):
+            return msg.isEmpty ? "服务器返回错误 (\(code))" : msg
+        case .decodingError(let msg):
+            return "数据解析失败：\(msg)"
+        case .transportError(let msg):
+            return msg
+        }
+    }
+}
+
+private struct OSMErrorDetailPayload: Decodable {
+    let detail: String?
+    let message: String?
+}
+
+/// Primary async/await API client for OSM.
+/// Uses one unified `X-Emby-Token` header for both `/api/tv/*` media routes and `/api/*` admin routes,
+/// pins a consistent `User-Agent` (required for 115 302 direct-play), and resolves Cloudflare dynamic ports
+/// transparently through `OSMServerRouteResolver`.
+public actor OSMAPIClient {
+    public nonisolated let serverEntry: String
+    public nonisolated let identity: OSMClientIdentity
+    public private(set) var accessToken: String
+    public private(set) var userId: String
+
+    private let session: URLSession
+    private let routeResolver: OSMServerRouteResolver
+    private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
+
+    public init(
+        serverEntry: String,
+        identity: OSMClientIdentity,
+        accessToken: String = "",
+        userId: String = "",
+        session: URLSession = .shared,
+        routeResolver: OSMServerRouteResolver? = nil
+    ) {
+        let normalized = OSMURLNormalizer.normalizeBaseURL(serverEntry)
+        self.serverEntry = normalized
+        self.identity = identity
+        self.accessToken = accessToken
+        self.userId = userId
+        self.session = session
+        self.decoder = JSONDecoder()
+        self.encoder = JSONEncoder()
+
+        if let routeResolver {
+            self.routeResolver = routeResolver
+        } else {
+            let probeSession = session
+            let probeIdentity = identity
+            self.routeResolver = OSMServerRouteResolver { entry in
+                try await Self.probeEntry(entry, session: probeSession, identity: probeIdentity)
+            }
+        }
+    }
+
+    public func updateSession(accessToken: String, userId: String, serverId: String? = nil) async {
+        self.accessToken = accessToken
+        self.userId = userId
+        if let serverId, !serverId.isEmpty {
+            await routeResolver.restore(entry: serverEntry, serverId: serverId)
+        }
+    }
+
+    public func currentEndpoint() async throws -> String {
+        try await routeResolver.endpoint(for: serverEntry)
+    }
+
+    public var encodedUserPath: String {
+        let encoded = userId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userId
+        return "/api/tv/Users/\(encoded)"
+    }
+
+    // MARK: - Server Probe & Cloudflare Redirect Resolution
+
+    public static func probeEntry(
+        _ entry: String,
+        session: URLSession = .shared,
+        identity: OSMClientIdentity
+    ) async throws -> OSMProbedInstance {
+        let normalized = OSMURLNormalizer.normalizeBaseURL(entry)
+        guard let healthURL = URL(string: "\(normalized)/api/health") else {
+            throw OSMServerRouteError.invalidEntryURL
+        }
+
+        let noRedirectDelegate = NoRedirectSessionDelegate()
+        let probeSession = URLSession(configuration: session.configuration, delegate: noRedirectDelegate, delegateQueue: nil)
+        defer { probeSession.invalidateAndCancel() }
+
+        var healthReq = URLRequest(url: healthURL)
+        healthReq.httpMethod = "GET"
+        healthReq.timeoutInterval = 8
+        for (k, v) in identity.headers() { healthReq.setValue(v, forHTTPHeaderField: k) }
+
+        var resolvedBase = normalized
+        do {
+            let (_, resp) = try await probeSession.data(for: healthReq)
+            if let http = resp as? HTTPURLResponse,
+               (300...399).contains(http.statusCode),
+               let location = http.value(forHTTPHeaderField: "Location") {
+                resolvedBase = try OSMServerRouteResolver.validatedRedirectDestination(
+                    entry: normalized,
+                    location: location
+                )
+            }
+        } catch let routeErr as OSMServerRouteError {
+            throw routeErr
+        } catch {
+            // Fall through to public info check in case `/api/health` is behind a custom proxy.
+        }
+
+        guard let infoURL = URL(string: "\(resolvedBase)/api/tv/System/Info/Public") else {
+            throw OSMServerRouteError.invalidEntryURL
+        }
+        var infoReq = URLRequest(url: infoURL)
+        infoReq.httpMethod = "GET"
+        infoReq.timeoutInterval = 8
+        infoReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (k, v) in identity.headers() { infoReq.setValue(v, forHTTPHeaderField: k) }
+
+        let (data, resp) = try await probeSession.data(for: infoReq)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw OSMServerRouteError.probeFailed("无法连接到 OSM 媒体服务器，请核对地址")
+        }
+        let info = try JSONDecoder().decode(OSMServerPublicInfo.self, from: data)
+        return OSMProbedInstance(
+            address: resolvedBase,
+            serverId: info.id,
+            serverName: info.serverName,
+            isOSM: info.isOSMServer
+        )
+    }
+
+    public func probeAndRegister() async throws -> OSMProbedInstance {
+        let instance = try await Self.probeEntry(serverEntry, session: session, identity: identity)
+        try await routeResolver.register(entry: serverEntry, instance: instance)
+        return instance
+    }
+
+    // MARK: - Auth
+
+    public func authenticate(username: String, password: String) async throws -> OSMAuthResponse {
+        struct LoginBody: Encodable {
+            let Username: String
+            let Pw: String
+        }
+        let response: OSMAuthResponse = try await request(
+            method: "POST",
+            path: "/api/tv/Users/AuthenticateByName",
+            body: LoginBody(Username: username, Pw: password),
+            authenticated: false
+        )
+        self.accessToken = response.accessToken
+        self.userId = response.user.id
+        if let sid = response.serverId ?? response.user.serverId {
+            await routeResolver.restore(entry: serverEntry, serverId: sid)
+        }
+        return response
+    }
+
+    public func fetchCurrentUser() async throws -> OSMUser {
+        try await request(method: "GET", path: "/api/tv/Users/Me")
+    }
+
+    public func fetchServerBranding() async throws -> OSMServerBranding {
+        try await request(method: "GET", path: "/api/tv/System/Branding", authenticated: false)
+    }
+
+    public func fetchServerAppearance() async throws -> OSMServerAppearance {
+        try await request(method: "GET", path: "/api/tv/System/Appearance")
+    }
+
+    /// Calls `POST /api/tv/auth/browser-session` and returns any `Set-Cookie` cookies
+    /// so an embedded `WKWebView` can open low-frequency OSM admin pages already signed in.
+    public func issueBrowserSessionCookies() async throws -> [HTTPCookie] {
+        let base = try await routeResolver.endpoint(for: serverEntry)
+        guard let url = URL(string: "\(base)/api/tv/auth/browser-session") else {
+            throw OSMAPIError.invalidURL("\(base)/api/tv/auth/browser-session")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        for (k, v) in identity.headers(token: accessToken) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let (_, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { return [] }
+        guard (200...299).contains(http.statusCode) else {
+            throw OSMAPIError.httpError(statusCode: http.statusCode, message: "建立后台会话失败")
+        }
+        let headerFields = (http.allHeaderFields as? [String: String]) ?? [:]
+        return HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: url)
+    }
+
+    public func logout() async {
+        _ = try? await requestNoContent(method: "POST", path: "/api/tv/Sessions/Logout")
+        accessToken = ""
+    }
+
+    // MARK: - Home & Libraries
+
+    public func fetchPersonalRecommendations(limit: Int = 8) async throws -> [OSMMediaItem] {
+        let page: OSMItemsPage<OSMMediaItem> = try await request(
+            method: "GET",
+            path: "\(encodedUserPath)/Items/PersonalRecommendations",
+            query: [
+                URLQueryItem(name: "Limit", value: String(limit)),
+                URLQueryItem(name: "Fields", value: "Overview,Genres,PrimaryImageAspectRatio")
+            ]
+        )
+        return page.items
+    }
+
+    public func fetchResumeItems(limit: Int = 20) async throws -> [OSMMediaItem] {
+        let page: OSMItemsPage<OSMMediaItem> = try await request(
+            method: "GET",
+            path: "\(encodedUserPath)/Items/Resume",
+            query: [
+                URLQueryItem(name: "Limit", value: String(limit)),
+                URLQueryItem(name: "Fields", value: "Overview,MediaSources")
+            ]
+        )
+        return page.items
+    }
+
+    public func fetchLibraryViews() async throws -> [OSMMediaItem] {
+        let page: OSMItemsPage<OSMMediaItem> = try await request(
+            method: "GET",
+            path: "\(encodedUserPath)/Views"
+        )
+        return page.items
+    }
+
+    public func fetchLatestItems(parentId: String, limit: Int = 16) async throws -> [OSMMediaItem] {
+        let page: OSMItemsPage<OSMMediaItem> = try await request(
+            method: "GET",
+            path: "\(encodedUserPath)/Items/Latest",
+            query: [
+                URLQueryItem(name: "ParentId", value: parentId),
+                URLQueryItem(name: "Limit", value: String(limit)),
+                URLQueryItem(name: "Fields", value: "Overview,Genres")
+            ]
+        )
+        return page.items
+    }
+
+    public func fetchLibraryItems(
+        parentId: String? = nil,
+        sortBy: String = "DateCreated",
+        sortOrder: String = "Descending",
+        filters: String? = nil,
+        searchTerm: String? = nil,
+        startIndex: Int = 0,
+        limit: Int = 40,
+        recursive: Bool = true
+    ) async throws -> OSMItemsPage<OSMMediaItem> {
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "SortBy", value: sortBy),
+            URLQueryItem(name: "SortOrder", value: sortOrder),
+            URLQueryItem(name: "StartIndex", value: String(startIndex)),
+            URLQueryItem(name: "Limit", value: String(limit)),
+            URLQueryItem(name: "Recursive", value: recursive ? "true" : "false"),
+            URLQueryItem(name: "Fields", value: "Overview,Genres,PrimaryImageAspectRatio")
+        ]
+        if let parentId, !parentId.isEmpty {
+            query.append(URLQueryItem(name: "ParentId", value: parentId))
+        }
+        if let filters, !filters.isEmpty {
+            query.append(URLQueryItem(name: "Filters", value: filters))
+        }
+        if let searchTerm, !searchTerm.isEmpty {
+            query.append(URLQueryItem(name: "SearchTerm", value: searchTerm))
+        }
+        return try await request(method: "GET", path: "\(encodedUserPath)/Items", query: query)
+    }
+
+    public func fetchFavoriteItems(startIndex: Int = 0, limit: Int = 40) async throws -> OSMItemsPage<OSMMediaItem> {
+        try await fetchLibraryItems(
+            sortBy: "DateCreated",
+            sortOrder: "Descending",
+            filters: "IsFavorite",
+            startIndex: startIndex,
+            limit: limit
+        )
+    }
+
+    // MARK: - Detail, Seasons, Episodes & User Actions
+
+    public func fetchItemDetail(itemId: String) async throws -> OSMMediaItem {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        return try await request(
+            method: "GET",
+            path: "\(encodedUserPath)/Items/\(encoded)"
+        )
+    }
+
+    public func fetchSeasons(seriesId: String) async throws -> [OSMMediaItem] {
+        let encoded = seriesId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? seriesId
+        let page: OSMItemsPage<OSMMediaItem> = try await request(
+            method: "GET",
+            path: "/api/tv/Shows/\(encoded)/Seasons",
+            query: [URLQueryItem(name: "UserId", value: userId)]
+        )
+        return page.items
+    }
+
+    public func fetchEpisodes(seriesId: String, seasonId: String? = nil, startIndex: Int = 0, limit: Int = 100) async throws -> OSMItemsPage<OSMMediaItem> {
+        let encoded = seriesId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? seriesId
+        var query = [
+            URLQueryItem(name: "UserId", value: userId),
+            URLQueryItem(name: "StartIndex", value: String(startIndex)),
+            URLQueryItem(name: "Limit", value: String(limit)),
+            URLQueryItem(name: "Fields", value: "Overview,MediaSources")
+        ]
+        if let seasonId, !seasonId.isEmpty {
+            query.append(URLQueryItem(name: "SeasonId", value: seasonId))
+        }
+        return try await request(method: "GET", path: "/api/tv/Shows/\(encoded)/Episodes", query: query)
+    }
+
+    public func fetchSimilarItems(itemId: String, limit: Int = 12) async throws -> [OSMMediaItem] {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        let page: OSMItemsPage<OSMMediaItem> = try await request(
+            method: "GET",
+            path: "/api/tv/Items/\(encoded)/Similar",
+            query: [URLQueryItem(name: "Limit", value: String(limit))]
+        )
+        return page.items
+    }
+
+    public func setFavorite(itemId: String, isFavorite: Bool) async throws {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        try await requestNoContent(
+            method: isFavorite ? "POST" : "DELETE",
+            path: "\(encodedUserPath)/FavoriteItems/\(encoded)"
+        )
+    }
+
+    public func setPlayed(itemId: String, played: Bool) async throws {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        try await requestNoContent(
+            method: played ? "POST" : "DELETE",
+            path: "\(encodedUserPath)/PlayedItems/\(encoded)"
+        )
+    }
+
+    // MARK: - Playback, Danmaku & Progress Reporting
+
+    public func fetchPlaybackInfo(itemId: String) async throws -> OSMPlaybackInfoResponse {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        return try await request(
+            method: "POST",
+            path: "/api/tv/Items/\(encoded)/PlaybackInfo",
+            query: [URLQueryItem(name: "UserId", value: userId)]
+        )
+    }
+
+    public func fetchDanmaku(itemId: String, playSessionId: String? = nil) async throws -> OSMDanmakuResponse {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        var query: [URLQueryItem] = []
+        if let playSessionId, !playSessionId.isEmpty {
+            query.append(URLQueryItem(name: "PlaySessionId", value: playSessionId))
+        }
+        return try await request(method: "GET", path: "/api/tv/Items/\(encoded)/Danmaku", query: query)
+    }
+
+    public func reportPlaybackStarted(_ payload: OSMPlaybackReportPayload) async {
+        _ = try? await requestNoContent(method: "POST", path: "/api/tv/Sessions/Playing", body: payload)
+    }
+
+    public func reportPlaybackProgress(_ payload: OSMPlaybackReportPayload) async {
+        _ = try? await requestNoContent(method: "POST", path: "/api/tv/Sessions/Playing/Progress", body: payload)
+    }
+
+    public func reportPlaybackStopped(_ payload: OSMPlaybackReportPayload) async {
+        _ = try? await requestNoContent(method: "POST", path: "/api/tv/Sessions/Playing/Stopped", body: payload)
+    }
+
+    // MARK: - High-Frequency Admin Endpoints (Same `X-Emby-Token`)
+
+    public func fetchSystemResourceUsage() async throws -> OSMSystemResourceUsage {
+        try await request(method: "GET", path: "/api/system/resource-usage")
+    }
+
+    public func fetchSubscriptionOverview() async throws -> OSMSubscriptionOverview {
+        try await request(method: "GET", path: "/api/subscriptions/overview")
+    }
+
+    // MARK: - Core HTTP Transport
+
+    private func request<Response: Decodable>(
+        method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        authenticated: Bool = true
+    ) async throws -> Response {
+        let data = try await sendRaw(method: method, path: path, query: query, bodyData: nil, authenticated: authenticated)
+        do {
+            return try decoder.decode(Response.self, from: data)
+        } catch {
+            throw OSMAPIError.decodingError(error.localizedDescription)
+        }
+    }
+
+    private func request<Body: Encodable, Response: Decodable>(
+        method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        body: Body,
+        authenticated: Bool = true
+    ) async throws -> Response {
+        let encoded = try encoder.encode(body)
+        let data = try await sendRaw(method: method, path: path, query: query, bodyData: encoded, authenticated: authenticated)
+        do {
+            return try decoder.decode(Response.self, from: data)
+        } catch {
+            throw OSMAPIError.decodingError(error.localizedDescription)
+        }
+    }
+
+    private func requestNoContent(
+        method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        authenticated: Bool = true
+    ) async throws {
+        _ = try await sendRaw(method: method, path: path, query: query, bodyData: nil, authenticated: authenticated)
+    }
+
+    private func requestNoContent<Body: Encodable>(
+        method: String,
+        path: String,
+        query: [URLQueryItem] = [],
+        body: Body,
+        authenticated: Bool = true
+    ) async throws {
+        let encoded = try encoder.encode(body)
+        _ = try await sendRaw(method: method, path: path, query: query, bodyData: encoded, authenticated: authenticated)
+    }
+
+    private func sendRaw(
+        method: String,
+        path: String,
+        query: [URLQueryItem],
+        bodyData: Data?,
+        authenticated: Bool,
+        isRetryAfterRouteRefresh: Bool = false
+    ) async throws -> Data {
+        let base = try await routeResolver.endpoint(for: serverEntry)
+        guard var components = URLComponents(string: base + path) else {
+            throw OSMAPIError.invalidURL(base + path)
+        }
+        if !query.isEmpty {
+            let existing = components.queryItems ?? []
+            components.queryItems = existing + query
+        }
+        guard let url = components.url else {
+            throw OSMAPIError.invalidURL(base + path)
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = path.contains("/discover/pt-resources") ? 60 : 30
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if bodyData != nil {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = bodyData
+        }
+        for (k, v) in identity.headers(token: authenticated ? accessToken : nil) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                throw OSMAPIError.transportError("服务器响应无效")
+            }
+            if (200...299).contains(http.statusCode) {
+                return data
+            }
+            let detail = (try? decoder.decode(OSMErrorDetailPayload.self, from: data))
+                .flatMap { $0.detail ?? $0.message } ?? ""
+            if http.statusCode == 401 {
+                throw OSMAPIError.unauthorized(detail)
+            }
+            if http.statusCode == 403 {
+                throw OSMAPIError.forbidden(detail)
+            }
+            throw OSMAPIError.httpError(statusCode: http.statusCode, message: detail)
+        } catch let apiError as OSMAPIError {
+            throw apiError
+        } catch {
+            // If dynamic Cloudflare port changed, invalidate and retry once.
+            if !isRetryAfterRouteRefresh && base != serverEntry {
+                await routeResolver.invalidate(entry: serverEntry, failedTarget: base)
+                return try await sendRaw(
+                    method: method,
+                    path: path,
+                    query: query,
+                    bodyData: bodyData,
+                    authenticated: authenticated,
+                    isRetryAfterRouteRefresh: true
+                )
+            }
+            throw OSMAPIError.transportError(error.localizedDescription)
+        }
+    }
+}
+
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}

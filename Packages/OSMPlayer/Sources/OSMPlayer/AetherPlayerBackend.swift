@@ -1,0 +1,256 @@
+import AetherEngine
+import Combine
+import Foundation
+import OSMCore
+import SwiftUI
+
+/// Primary iOS/iPadOS hardware decoding playback backend powered by `AetherEngine`.
+///
+/// Key capabilities aligned with OSM:
+/// - Apple VideoToolbox HW decode (H.264 / HEVC Main10 / AV1) with automatic `dav1d`/libavcodec fallback
+/// - Native HDR10 / HLG / Dolby Vision output (no pink/green tint)
+/// - Native Blu-ray `.iso` playback using OSM's `BlurayPlaylist` hint
+/// - Origin-scoped `X-Emby-Token` + redirect-preserved `User-Agent` (zero-403 115 302 direct play!)
+/// - Live `$activeVideoDecoder` & `$activeAudioDecoder` stats readout
+@MainActor
+public final class AetherPlayerBackend {
+    public let engine: AetherEngine
+
+    public var onStatusChange: ((OSMPlaybackStatus) -> Void)?
+    public var onTimeChange: ((TimeInterval, TimeInterval) -> Void)?
+    public var onDiagnosticsChange: ((OSMPlayerDiagnostics) -> Void)?
+    public var onTracksChange: (([OSMPlayerTrack], Int?, [OSMPlayerTrack], Int?) -> Void)?
+    public var onSubtitleCuesChange: (([OSMRenderedSubtitleCue]) -> Void)?
+
+    private var cancellables: Set<AnyCancellable> = []
+    private var diagnostics = OSMPlayerDiagnostics()
+    private var currentDuration: TimeInterval = 0
+    private var currentTimeValue: TimeInterval = 0
+
+    public init() throws {
+        let instance = try AetherEngine()
+        instance.nativeAudioSessionActivationEnabled = true
+        self.engine = instance
+        bindPublishers()
+    }
+
+    private func bindPublishers() {
+        engine.$state
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in
+                guard let self else { return }
+                let mapped: OSMPlaybackStatus
+                switch state {
+                case .idle:
+                    mapped = .idle
+                case .loading:
+                    mapped = .loading
+                case .playing:
+                    mapped = .playing
+                case .paused:
+                    mapped = .paused
+                case .seeking:
+                    mapped = .buffering
+                case .ended:
+                    mapped = .ended
+                case .error(let message):
+                    mapped = .failed(message)
+                }
+                self.onStatusChange?(mapped)
+            }
+            .store(in: &cancellables)
+
+        engine.clock.$currentTime
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] time in
+                guard let self else { return }
+                self.currentTimeValue = time
+                self.onTimeChange?(time, self.currentDuration)
+            }
+            .store(in: &cancellables)
+
+        engine.$duration
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] duration in
+                guard let self else { return }
+                self.currentDuration = duration
+                self.onTimeChange?(self.currentTimeValue, duration)
+            }
+            .store(in: &cancellables)
+
+        engine.$activeVideoDecoder
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] decoder in
+                guard let self else { return }
+                self.diagnostics.engine = .aether
+                self.diagnostics.videoDecoder = decoder ?? "VideoToolbox (HW)"
+                self.onDiagnosticsChange?(self.diagnostics)
+            }
+            .store(in: &cancellables)
+
+        engine.$activeAudioDecoder
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] decoder in
+                guard let self else { return }
+                self.diagnostics.audioDecoder = decoder ?? ""
+                self.onDiagnosticsChange?(self.diagnostics)
+            }
+            .store(in: &cancellables)
+
+        engine.$videoFormat
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] fmt in
+                guard let self else { return }
+                self.diagnostics.dynamicRange = Self.formatVideoRange(fmt)
+                self.onDiagnosticsChange?(self.diagnostics)
+            }
+            .store(in: &cancellables)
+
+        engine.$sourceVideoFormat
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] fmt in
+                guard let self else { return }
+                self.diagnostics.sourceDynamicRange = Self.formatVideoRange(fmt)
+                self.onDiagnosticsChange?(self.diagnostics)
+            }
+            .store(in: &cancellables)
+
+        Publishers.CombineLatest4(
+            engine.$audioTracks,
+            engine.$activeAudioTrackIndex,
+            engine.$subtitleTracks,
+            engine.$activeSubtitleTrackIndex
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] audios, activeAudio, subs, activeSub in
+            guard let self else { return }
+            let audioList = audios.map {
+                OSMPlayerTrack(id: $0.id, title: $0.name, language: $0.language, codec: $0.codec, isExternal: false)
+            }
+            let subList = subs.map {
+                OSMPlayerTrack(
+                    id: $0.id,
+                    title: $0.name,
+                    language: $0.language,
+                    codec: $0.codec,
+                    isExternal: $0.id >= AetherEngine.externalSubtitleTrackIDBase
+                )
+            }
+            self.onTracksChange?(audioList, activeAudio, subList, activeSub)
+        }
+        .store(in: &cancellables)
+
+        engine.$subtitleCues
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] cues in
+                guard let self else { return }
+                let mapped: [OSMRenderedSubtitleCue] = cues.compactMap { cue -> OSMRenderedSubtitleCue? in
+                    switch cue.body {
+                    case .text(let value):
+                        return OSMRenderedSubtitleCue(
+                            id: "\(cue.id)",
+                            startTime: cue.startTime,
+                            endTime: cue.endTime,
+                            content: .text(value)
+                        )
+                    case .richText(let runs):
+                        let joined = runs.map(\.text).joined()
+                        guard !joined.isEmpty else { return nil }
+                        return OSMRenderedSubtitleCue(
+                            id: "\(cue.id)",
+                            startTime: cue.startTime,
+                            endTime: cue.endTime,
+                            content: .text(joined)
+                        )
+                    case .image(let img):
+                        return OSMRenderedSubtitleCue(
+                            id: "\(cue.id)",
+                            startTime: cue.startTime,
+                            endTime: cue.endTime,
+                            content: .bitmap(
+                                img.cgImage,
+                                width: Int(img.canvasSize.width),
+                                height: Int(img.canvasSize.height)
+                            )
+                        )
+                    }
+                }
+                self.onSubtitleCuesChange?(mapped)
+            }
+            .store(in: &cancellables)
+    }
+
+    public func load(_ request: OSMPlaybackLoadRequest) async throws {
+        var options = LoadOptions()
+        options.httpHeaders = request.httpHeaders
+        if let subId = request.initialSubtitleTrackId, subId >= 0 {
+            options.initialSubtitleTrackID = subId
+        }
+        options.externalSubtitles = request.externalSubtitles.map {
+            ExternalSubtitleTrack(url: $0.url, name: $0.title, language: $0.language)
+        }
+
+        _ = try await engine.load(
+            url: request.url,
+            startPosition: request.startPosition,
+            options: options,
+            audioSourceStreamIndex: request.initialAudioStreamIndex.map(Int32.init),
+            discPlaylist: request.blurayPlaylist.map { String(format: "%05d.mpls", $0) }
+        )
+        engine.play()
+    }
+
+    public func play() { engine.play() }
+    public func pause() { engine.pause() }
+    public func togglePlayPause() { engine.togglePlayPause() }
+    public func stop() { engine.stop() }
+    public func setRate(_ rate: Float) { engine.setRate(rate) }
+
+    public func seek(to seconds: TimeInterval) async {
+        await engine.seek(to: max(0, seconds))
+    }
+
+    public func selectAudioTrack(id: Int) {
+        engine.selectAudioTrack(index: id)
+    }
+
+    public func selectSubtitleTrack(id: Int?) {
+        if let id, id >= 0 {
+            engine.selectSubtitleTrack(index: id)
+        } else {
+            engine.clearSubtitle()
+        }
+    }
+
+    public func selectSidecarSubtitle(url: URL, httpHeaders: [String: String]? = nil) {
+        engine.selectSidecarSubtitle(url: url, httpHeaders: httpHeaders)
+    }
+
+    public static func prewarmNextEpisode(url: URL, httpHeaders: [String: String]) async {
+        _ = await AetherEngine.prewarm(url: url, httpHeaders: httpHeaders)
+    }
+
+    private static func formatVideoRange(_ format: VideoFormat) -> String {
+        switch format {
+        case .dolbyVision: return "Dolby Vision"
+        case .hdr10Plus: return "HDR10+"
+        case .hdr10: return "HDR10"
+        case .hlg: return "HLG"
+        case .sdr: return "SDR"
+        @unknown default: return String(describing: format).uppercased()
+        }
+    }
+}
+
+public struct OSMAetherVideoSurface: View {
+    public let backend: AetherPlayerBackend
+
+    public init(backend: AetherPlayerBackend) {
+        self.backend = backend
+    }
+
+    public var body: some View {
+        AetherPlayerSurface(engine: backend.engine)
+            .background(Color.black)
+    }
+}

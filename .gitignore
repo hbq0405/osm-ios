@@ -1,0 +1,23 @@
+# Generated Xcode project (regenerated via `xcodegen generate` from project.yml)
+*.xcodeproj
+*.xcworkspace
+!*.xcworkspace/contents.xcworkspacedata
+xcuserdata/
+
+# Build & SwiftPM artifacts
+.build/
+.swiftpm/
+DerivedData/
+build/
+dist/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+
+# Signing & local overrides
+*.mobileprovision
+*.p12
+*.cer
+Config.local.xcconfig
+.DS_Store

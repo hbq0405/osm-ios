@@ -1,0 +1,74 @@
+name: OSM
+options:
+  bundleIdPrefix: com.onestopmedia
+  deploymentTarget:
+    iOS: "17.4"
+  xcodeVersion: "16.0"
+  defaultConfig: Release
+
+packages:
+  OSMCore:
+    path: Packages/OSMCore
+  OSMDesignSystem:
+    path: Packages/OSMDesignSystem
+  OSMPlayer:
+    path: Packages/OSMPlayer
+
+targets:
+  OSM:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.4"
+    sources:
+      - path: OSMApp
+    dependencies:
+      - package: OSMCore
+      - package: OSMDesignSystem
+      - package: OSMPlayer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.onestopmedia.osm.ios
+        PRODUCT_NAME: OSM
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: OSM
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "OSM 需要访问本地网络以发现并连接局域网内的媒体服务器。"
+        INFOPLIST_KEY_UIViewControllerBasedStatusBarAppearance: YES
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    info:
+      path: OSMApp/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: OSM
+        LSRequiresIPhoneOS: true
+        UIBackgroundModes:
+          - audio
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSLocalNetworkUsageDescription: "OSM 需要访问本地网络以发现并连接局域网内的媒体服务器。"
+        UIRequiresFullScreen: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+schemes:
+  OSM:
+    build:
+      targets:
+        OSM: all
+    run:
+      config: Debug
+    archive:
+      config: Release
