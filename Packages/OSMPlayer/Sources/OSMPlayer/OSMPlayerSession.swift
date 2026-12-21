@@ -58,14 +58,35 @@ public final class OSMPlayerSession {
 
     public let aetherBackend: AetherPlayerBackend?
 
+    private struct ActiveReportContext: Sendable {
+        let loadID: UInt64
+        let itemId: String
+        let mediaSourceId: String
+        let playSessionId: String
+        let api: any OSMPlaybackSessionAPI
+        var hasReportedStart: Bool
+    }
+
+    private let backend: (any OSMPlayerBackendProtocol)?
     private let subtitleTranslation = OSMSubtitleTranslationController()
-    private var api: OSMAPIClient?
     private var prefs: OSMPlaybackPreferencesStore?
+    private var preferenceScope: OSMPreferenceScope = .global
+    private var activeReportContext: ActiveReportContext?
+    private var loadGeneration: UInt64 = 0
+    private var danmakuTask: Task<Void, Never>?
     private var lastProgressReportDate: Date = .distantPast
     private var autoSkippedKeys: Set<String> = []
 
     public init() {
-        self.aetherBackend = try? AetherPlayerBackend()
+        let aether = try? AetherPlayerBackend()
+        self.aetherBackend = aether
+        self.backend = aether
+        wireCallbacks()
+    }
+
+    public init(backend: (any OSMPlayerBackendProtocol)?) {
+        self.aetherBackend = backend as? AetherPlayerBackend
+        self.backend = backend
         wireCallbacks()
     }
 
@@ -85,33 +106,33 @@ public final class OSMPlayerSession {
             self?.syncSubtitleTranslationState()
         }
 
-        aetherBackend?.onStatusChange = { [weak self] newStatus in
+        backend?.onStatusChange = { [weak self] newStatus in
             self?.handleStatusUpdate(newStatus)
         }
-        aetherBackend?.onTimeChange = { [weak self] time, dur in
+        backend?.onTimeChange = { [weak self] time, dur in
             self?.handleTimeUpdate(time: time, duration: dur)
         }
-        aetherBackend?.onDiagnosticsChange = { [weak self] diag in
+        backend?.onDiagnosticsChange = { [weak self] diag in
             self?.diagnostics = diag
         }
-        aetherBackend?.onTracksChange = { [weak self] audios, activeA, subs, activeS in
+        backend?.onTracksChange = { [weak self] audios, activeA, subs, activeS in
             guard let self else { return }
             self.audioTracks = audios
             self.activeAudioTrackId = activeA
             self.subtitleTracks = subs
             if self.isSubtitleTranslationActive {
                 if activeS != nil {
-                    self.aetherBackend?.selectSubtitleTrack(id: nil)
+                    self.backend?.selectSubtitleTrack(id: nil)
                 }
                 self.activeSubtitleTrackId = nil
             } else {
                 self.activeSubtitleTrackId = activeS
             }
         }
-        aetherBackend?.onSubtitleCuesChange = { [weak self] cues in
+        backend?.onSubtitleCuesChange = { [weak self] cues in
             self?.subtitleCues = cues
         }
-        aetherBackend?.onVideoSizeChange = { [weak self] size in
+        backend?.onVideoSizeChange = { [weak self] size in
             guard let self, size.width > 0, size.height > 0 else { return }
             self.videoPresentationSize = size
         }
@@ -121,17 +142,28 @@ public final class OSMPlayerSession {
 
     public func open(
         item: OSMMediaItem,
-        api: OSMAPIClient,
+        api: any OSMPlaybackSessionAPI,
         prefs: OSMPlaybackPreferencesStore,
+        preferenceScope: OSMPreferenceScope = .global,
         preferredSourceId: String? = nil,
         startFromBeginning: Bool = false
     ) async {
-        await stopAndReport()
+        // Consume any prior session synchronously and fire its Stopped report without blocking the new open.
+        stopAndReportNonBlocking()
 
-        self.api = api
+        loadGeneration &+= 1
+        let gen = loadGeneration
+
         self.prefs = prefs
+        self.preferenceScope = preferenceScope
         self.item = item
+        self.sources = []
+        self.activeSource = nil
+        self.playSessionId = ""
+        self.currentTime = 0
+        self.duration = 0
         self.status = .loading
+        self.diagnostics = OSMPlayerDiagnostics()
         self.autoSkippedKeys = []
         self.danmakuComments = []
         self.subtitleCues = []
@@ -139,33 +171,32 @@ public final class OSMPlayerSession {
         self.activeSkipRegion = nil
         self.subtitleTranslation.reset()
 
-        guard let aether = aetherBackend else {
+        guard let backend else {
             self.status = .failed("播放器硬解引擎初始化失败")
             return
         }
 
-        self.skipMode = await prefs.skipMode()
+        let resolvedSkipMode = await prefs.skipMode(scope: preferenceScope)
+        guard self.loadGeneration == gen, !Task.isCancelled else { return }
+        self.skipMode = resolvedSkipMode
 
         do {
             let playbackInfo = try await api.fetchPlaybackInfo(itemId: item.id)
-            self.sources = playbackInfo.mediaSources
-            self.playSessionId = playbackInfo.playSessionId
+            guard self.loadGeneration == gen, !Task.isCancelled else { return }
 
             guard let source = playbackInfo.mediaSources.first(where: { $0.id == preferredSourceId })
                     ?? playbackInfo.mediaSources.first else {
                 self.status = .failed("没有可播放版本")
                 return
             }
-            self.activeSource = source
-            if let v = source.videoStream, let w = v.width, let h = v.height, w > 0, h > 0 {
-                self.videoPresentationSize = CGSize(width: CGFloat(w), height: CGFloat(h))
-            } else {
-                self.videoPresentationSize = .zero
-            }
 
             let endpoint = try await api.currentEndpoint()
+            guard self.loadGeneration == gen, !Task.isCancelled else { return }
+
             let token = await api.accessToken
             let userId = await api.userId
+            guard self.loadGeneration == gen, !Task.isCancelled else { return }
+
             let streamURL = try OSMPlaybackAddressResolver.resolveStreamURL(
                 source: source,
                 serverBaseURL: endpoint,
@@ -173,12 +204,14 @@ public final class OSMPlayerSession {
                 userId: userId
             )
 
-            // Resolve per-season audio ordinal lock (`etkn-tv` contract)
+            // Resolve per-season audio ordinal lock (`etkn-tv` contract), partitioned by account scope.
             let audioPick = await prefs.resolveAudioStreamIndex(
                 source: source,
                 seriesId: item.seriesId,
-                seasonNumber: item.parentIndexNumber
+                seasonNumber: item.parentIndexNumber,
+                scope: preferenceScope
             )
+            guard self.loadGeneration == gen, !Task.isCancelled else { return }
 
             // Collect external sidecar subtitles from OSM MediaStreams
             let externalSubs: [OSMExternalSubtitleRequest] = source.subtitleStreams
@@ -194,12 +227,27 @@ public final class OSMPlayerSession {
                 }
 
             let startPos = startFromBeginning ? 0 : item.resumePositionSeconds
-            let headers = api.identity.headers(token: token)
+            // Origin-isolated headers: external ISO targets receive only non-sensitive User-Agent.
+            let headers = OSMPlaybackAddressResolver.mediaRequestHeaders(
+                for: streamURL,
+                serverBaseURL: endpoint,
+                identity: api.identity,
+                token: token
+            )
             let translationPlan = source.subtitleTranslation
             let hasDefaultSubtitle = (source.defaultSubtitleStreamIndex ?? -1) >= 0
             let autoEnableTranslation = (translationPlan != nil && !(translationPlan?.key.isEmpty ?? true) && !hasDefaultSubtitle)
             if autoEnableTranslation, let savedOffsetMs = translationPlan?.subtitleOffsetMs {
                 self.subtitleOffsetSeconds = Double(savedOffsetMs) / 1000.0
+            }
+
+            self.sources = playbackInfo.mediaSources
+            self.playSessionId = playbackInfo.playSessionId
+            self.activeSource = source
+            if let v = source.videoStream, let w = v.width, let h = v.height, w > 0, h > 0 {
+                self.videoPresentationSize = CGSize(width: CGFloat(w), height: CGFloat(h))
+            } else {
+                self.videoPresentationSize = .zero
             }
 
             let request = OSMPlaybackLoadRequest(
@@ -218,32 +266,56 @@ public final class OSMPlayerSession {
             let approxDuration = Double(source.runTimeTicks ?? item.runTimeTicks ?? 0) / 10_000_000.0
             self.chapterLayout = OSMChapterLayout.resolve(chapters: chapters, duration: approxDuration)
 
-            // Attach live subtitle translation so server starts preparing the initial window in parallel with video buffering
-            self.subtitleTranslation.attach(
-                api: api,
-                itemId: item.id,
-                mediaSourceId: source.id,
-                playSessionId: playbackInfo.playSessionId,
-                plan: translationPlan,
-                autoEnable: autoEnableTranslation,
-                initialPositionSeconds: startPos,
-                initialOffsetSeconds: self.subtitleOffsetSeconds
-            )
+            // Attach live subtitle translation when using a concrete OSMAPIClient
+            if let concreteAPI = api as? OSMAPIClient {
+                self.subtitleTranslation.attach(
+                    api: concreteAPI,
+                    itemId: item.id,
+                    mediaSourceId: source.id,
+                    playSessionId: playbackInfo.playSessionId,
+                    plan: translationPlan,
+                    autoEnable: autoEnableTranslation,
+                    initialPositionSeconds: startPos,
+                    initialOffsetSeconds: self.subtitleOffsetSeconds
+                )
+            }
 
-            // Fetch danmaku in background without delaying first frame
-            Task { [weak self] in
-                if let resp = try? await api.fetchDanmaku(itemId: item.id, playSessionId: playbackInfo.playSessionId) {
-                    await MainActor.run {
-                        self?.danmakuComments = resp.comments
-                    }
+            // Fetch danmaku in background gated by the same load generation
+            self.danmakuTask?.cancel()
+            let danmakuItemId = item.id
+            let danmakuSessionId = playbackInfo.playSessionId
+            self.danmakuTask = Task { [weak self] in
+                guard let resp = try? await api.fetchDanmaku(itemId: danmakuItemId, playSessionId: danmakuSessionId),
+                      !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, self.loadGeneration == gen, !Task.isCancelled else { return }
+                    self.danmakuComments = resp.comments
                 }
             }
 
-            try await aether.load(request)
-            await reportStart()
+            try await backend.load(request)
+
+            // Verify this load has not been superseded or stopped while backend was preparing.
+            guard self.loadGeneration == gen, !Task.isCancelled else {
+                backend.stop()
+                return
+            }
+
+            let context = ActiveReportContext(
+                loadID: gen,
+                itemId: item.id,
+                mediaSourceId: source.id,
+                playSessionId: playbackInfo.playSessionId,
+                api: api,
+                hasReportedStart: true
+            )
+            self.activeReportContext = context
+            self.currentTime = startPos
+            await reportStart(context: context, positionSeconds: startPos)
         } catch is CancellationError {
-            // Navigation superseded this load; do not surface as failure.
+            // Navigation or retry superseded this load; do not surface as failure.
         } catch {
+            guard self.loadGeneration == gen, !Task.isCancelled else { return }
             self.status = .failed(error.localizedDescription)
         }
     }
@@ -251,14 +323,14 @@ public final class OSMPlayerSession {
     // MARK: - Transport Controls
 
     public func togglePlayPause() {
-        aetherBackend?.togglePlayPause()
+        backend?.togglePlayPause()
     }
 
     public func seek(to seconds: TimeInterval) async {
         let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
         currentTime = clamped
         subtitleTranslation.notifySeek(to: clamped)
-        await aetherBackend?.seek(to: clamped)
+        await backend?.seek(to: clamped)
     }
 
     public func seekRelative(_ delta: TimeInterval) async {
@@ -267,22 +339,23 @@ public final class OSMPlayerSession {
 
     public func setRate(_ rate: Float) {
         playbackRate = rate
-        aetherBackend?.setRate(rate)
+        backend?.setRate(rate)
     }
 
     public func selectAudioTrack(id: Int) {
-        aetherBackend?.selectAudioTrack(id: id)
-        // Save per-season audio ordinal lock (`etkn-tv` behavior)
+        backend?.selectAudioTrack(id: id)
+        // Save per-season audio ordinal lock (`etkn-tv` behavior), partitioned by account scope
         if let item, let seriesId = item.seriesId, let season = item.parentIndexNumber,
            let ordinal = audioTracks.firstIndex(where: { $0.id == id }),
            let prefs {
-            Task { await prefs.lockAudioOrdinal(ordinal, seriesId: seriesId, seasonNumber: season) }
+            let scope = preferenceScope
+            Task { await prefs.lockAudioOrdinal(ordinal, seriesId: seriesId, seasonNumber: season, scope: scope) }
         }
     }
 
     public func enableSubtitleTranslation() {
         guard subtitleTranslation.isAvailable else { return }
-        aetherBackend?.selectSubtitleTrack(id: nil)
+        backend?.selectSubtitleTrack(id: nil)
         activeSubtitleTrackId = nil
         subtitleTranslation.setEnabled(true)
         subtitleTranslation.updatePlaybackPosition(currentTime: currentTime, offsetSeconds: subtitleOffsetSeconds)
@@ -290,7 +363,7 @@ public final class OSMPlayerSession {
 
     public func selectSubtitleTrack(id: Int?) {
         subtitleTranslation.setEnabled(false)
-        aetherBackend?.selectSubtitleTrack(id: id)
+        backend?.selectSubtitleTrack(id: id)
     }
 
     public func adjustSubtitleOffset(deltaSeconds: TimeInterval) {
@@ -317,48 +390,84 @@ public final class OSMPlayerSession {
         }
     }
 
+    /// Synchronously consumes the active playback session and sends at most one `Stopped` report
+    /// in the background so UI dismissal or reopening another stream is never blocked by network latency.
+    public func stopAndReportNonBlocking() {
+        guard let pending = consumeActiveSessionAndStop() else { return }
+        Task {
+            await pending.api.reportPlaybackStopped(pending.payload)
+        }
+    }
+
+    /// Synchronously consumes the active playback session before any `await`, guaranteeing
+    /// at-most-once `Stopped` reporting only for sessions that actually reported `Started`.
     public func stopAndReport() async {
-        let itemToReport = item
-        let sourceToReport = activeSource
-        let sessionId = playSessionId
+        guard let pending = consumeActiveSessionAndStop() else { return }
+        await pending.api.reportPlaybackStopped(pending.payload)
+    }
+
+    private func consumeActiveSessionAndStop() -> (api: any OSMPlaybackSessionAPI, payload: OSMPlaybackReportPayload)? {
+        // Invalidate any in-flight open/danmaku work before touching state.
+        loadGeneration &+= 1
+        danmakuTask?.cancel()
+        danmakuTask = nil
+
+        let consumed = activeReportContext
+        activeReportContext = nil
+
         let pos = currentTime
-        let apiClient = api
         let reportedAudio = activeAudioTrackId
         let reportedSubtitle: Int? = isSubtitleTranslationActive ? -2 : activeSubtitleTrackId
 
         subtitleTranslation.reset()
-        aetherBackend?.stop()
+        backend?.stop()
         status = .idle
         activeSkipRegion = nil
         subtitleCues = []
+        sources = []
+        activeSource = nil
+        playSessionId = ""
+        currentTime = 0
+        duration = 0
+        danmakuComments = []
+        autoSkippedKeys = []
 
-        if let apiClient, let itemToReport, let sourceToReport, !sessionId.isEmpty {
-            await apiClient.reportPlaybackStopped(
-                OSMPlaybackReportPayload(
-                    itemId: itemToReport.id,
-                    mediaSourceId: sourceToReport.id,
-                    playSessionId: sessionId,
-                    positionSeconds: pos,
-                    isPaused: true,
-                    audioStreamIndex: reportedAudio,
-                    subtitleStreamIndex: reportedSubtitle
-                )
-            )
+        guard let consumed, consumed.hasReportedStart, !consumed.playSessionId.isEmpty else {
+            return nil
         }
+
+        let payload = OSMPlaybackReportPayload(
+            itemId: consumed.itemId,
+            mediaSourceId: consumed.mediaSourceId,
+            playSessionId: consumed.playSessionId,
+            positionSeconds: pos,
+            isPaused: true,
+            audioStreamIndex: reportedAudio,
+            subtitleStreamIndex: reportedSubtitle
+        )
+        return (consumed.api, payload)
     }
 
     // MARK: - Internal State Updates & Progress Reporting
 
     private func handleStatusUpdate(_ newStatus: OSMPlaybackStatus) {
+        if newStatus == .ended {
+            // Consume session synchronously so subsequent view dismissal cannot emit a duplicate Stopped report.
+            stopAndReportNonBlocking()
+            status = .ended
+            return
+        }
+        guard activeReportContext != nil || status == .loading else {
+            return
+        }
         status = newStatus
         if newStatus == .paused {
             Task { await reportProgress(force: true) }
-        } else if newStatus == .ended {
-            Task { await stopAndReport() }
         }
     }
 
     private func handleTimeUpdate(time: TimeInterval, duration: TimeInterval) {
+        guard activeReportContext != nil || status == .loading else { return }
         self.currentTime = time
         if duration > 0 && abs(duration - self.duration) > 0.5 {
             self.duration = duration
@@ -394,15 +503,15 @@ public final class OSMPlayerSession {
         }
     }
 
-    private func reportStart() async {
-        guard let api, let item, let source = activeSource, !playSessionId.isEmpty else { return }
+    private func reportStart(context: ActiveReportContext, positionSeconds: TimeInterval) async {
+        guard !context.playSessionId.isEmpty else { return }
         lastProgressReportDate = Date()
-        await api.reportPlaybackStarted(
+        await context.api.reportPlaybackStarted(
             OSMPlaybackReportPayload(
-                itemId: item.id,
-                mediaSourceId: source.id,
-                playSessionId: playSessionId,
-                positionSeconds: currentTime,
+                itemId: context.itemId,
+                mediaSourceId: context.mediaSourceId,
+                playSessionId: context.playSessionId,
+                positionSeconds: positionSeconds,
                 isPaused: false,
                 audioStreamIndex: activeAudioTrackId,
                 subtitleStreamIndex: isSubtitleTranslationActive ? -2 : activeSubtitleTrackId
@@ -411,14 +520,16 @@ public final class OSMPlayerSession {
     }
 
     private func reportProgress(force: Bool) async {
-        guard let api, let item, let source = activeSource, !playSessionId.isEmpty else { return }
+        guard let context = activeReportContext,
+              context.hasReportedStart,
+              !context.playSessionId.isEmpty else { return }
         if !force && Date().timeIntervalSince(lastProgressReportDate) < 9 { return }
         lastProgressReportDate = Date()
-        await api.reportPlaybackProgress(
+        await context.api.reportPlaybackProgress(
             OSMPlaybackReportPayload(
-                itemId: item.id,
-                mediaSourceId: source.id,
-                playSessionId: playSessionId,
+                itemId: context.itemId,
+                mediaSourceId: context.mediaSourceId,
+                playSessionId: context.playSessionId,
                 positionSeconds: currentTime,
                 isPaused: !status.isPlaying,
                 audioStreamIndex: activeAudioTrackId,

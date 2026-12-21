@@ -11,11 +11,21 @@ struct MediaDetailView: View {
     @State private var seasons: [OSMMediaItem] = []
     @State private var selectedSeasonId: String = ""
     @State private var episodes: [OSMMediaItem] = []
+    @State private var episodesTotalCount = 0
+    @State private var isLoadingEpisodes = false
+    @State private var episodesTask: Task<Void, Never>?
+    @State private var episodesRequestID: UInt64 = 0
     @State private var similar: [OSMMediaItem] = []
     @State private var selectedSourceId: String = ""
     @State private var isLoading = true
     @State private var isFavorite = false
+    @State private var confirmedFavorite = false
+    @State private var favoriteMutationVersion: UInt64 = 0
     @State private var isPlayed = false
+    @State private var confirmedPlayed = false
+    @State private var playedMutationVersion: UInt64 = 0
+    @State private var actionErrorMessage: String?
+    @State private var failedActionRetry: (() -> Void)?
 
     private var activeItem: OSMMediaItem? { item ?? initialItem }
 
@@ -35,6 +45,25 @@ struct MediaDetailView: View {
                 if let media = activeItem {
                     heroHeader(media)
                     actionBar(media)
+                    if let actionErrorMessage {
+                        HStack(spacing: 10) {
+                            Label(actionErrorMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(OSMTheme.crimson)
+                            Spacer()
+                            if let retry = failedActionRetry {
+                                Button("重试") {
+                                    retry()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appState.accentColor)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .osmGlassCard(cornerRadius: 12, tint: OSMTheme.crimson)
+                        .padding(.horizontal, 18)
+                    }
                     mediaTechnicalBadges(media)
 
                     if let overview = media.overview, !overview.isEmpty {
@@ -134,6 +163,9 @@ struct MediaDetailView: View {
         }
         .task(id: itemId) {
             await loadDetail()
+        }
+        .onDisappear {
+            episodesTask?.cancel()
         }
     }
 
@@ -311,8 +343,9 @@ struct MediaDetailView: View {
                         ForEach(seasons) { season in
                             let active = selectedSeasonId == season.id
                             Button {
+                                guard selectedSeasonId != season.id else { return }
                                 selectedSeasonId = season.id
-                                Task { await loadEpisodes(seasonId: season.id) }
+                                triggerLoadEpisodes(seasonId: season.id, reset: true)
                             } label: {
                                 Text(season.name)
                                     .font(.subheadline.weight(.semibold))
@@ -389,9 +422,38 @@ struct MediaDetailView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!ep.isPlayable)
+                        .onAppear {
+                            if ep.id == episodes.last?.id,
+                               episodes.count < episodesTotalCount,
+                               !isLoadingEpisodes {
+                                triggerLoadEpisodes(seasonId: selectedSeasonId, reset: false)
+                            }
+                        }
+                    }
+
+                    if isLoadingEpisodes {
+                        ProgressView().tint(appState.accentColor)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    } else if episodes.count < episodesTotalCount {
+                        Button {
+                            triggerLoadEpisodes(seasonId: selectedSeasonId, reset: false)
+                        } label: {
+                            Text("加载更多剧集（已加载 \(episodes.count) / \(episodesTotalCount)）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appState.accentColor)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .osmGlassCard(cornerRadius: 12)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 18)
+            } else if isLoadingEpisodes {
+                ProgressView().tint(appState.accentColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
             }
         }
     }
@@ -430,53 +492,142 @@ struct MediaDetailView: View {
 
     private func loadDetail() async {
         guard let api = appState.api else { return }
+        let sessionID = appState.sessionID
         isLoading = true
+        actionErrorMessage = nil
+        failedActionRetry = nil
         defer { isLoading = false }
 
         do {
             let detail = try await api.fetchItemDetail(itemId: itemId)
+            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
             self.item = detail
-            self.isFavorite = detail.userData?.isFavorite == true
-            self.isPlayed = detail.userData?.played == true
+            let serverFav = detail.userData?.isFavorite == true
+            let serverPlayed = detail.userData?.played == true
+            self.isFavorite = serverFav
+            self.confirmedFavorite = serverFav
+            self.isPlayed = serverPlayed
+            self.confirmedPlayed = serverPlayed
             self.selectedSourceId = detail.mediaSources?.first?.id ?? ""
 
             if detail.type == "Series" {
                 let loadedSeasons = (try? await api.fetchSeasons(seriesId: detail.id)) ?? []
+                guard !Task.isCancelled, appState.sessionID == sessionID else { return }
                 self.seasons = loadedSeasons
                 if let first = loadedSeasons.first {
                     self.selectedSeasonId = first.id
-                    await loadEpisodes(seasonId: first.id, seriesId: detail.id)
+                    await loadEpisodes(seasonId: first.id, seriesId: detail.id, reset: true)
                 }
             } else if detail.type == "Season", let sid = detail.seriesId {
                 self.selectedSeasonId = detail.id
-                await loadEpisodes(seasonId: detail.id, seriesId: sid)
+                await loadEpisodes(seasonId: detail.id, seriesId: sid, reset: true)
             }
 
-            self.similar = (try? await api.fetchSimilarItems(itemId: detail.id, limit: 12)) ?? []
+            let sims = (try? await api.fetchSimilarItems(itemId: detail.id, limit: 12)) ?? []
+            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+            self.similar = sims
         } catch {
             // Keep initialItem visible on transient failure
         }
     }
 
-    private func loadEpisodes(seasonId: String, seriesId: String? = nil) async {
-        guard let api = appState.api, let sid = seriesId ?? activeItem?.seriesId ?? activeItem?.id else { return }
-        if let page = try? await api.fetchEpisodes(seriesId: sid, seasonId: seasonId) {
-            self.episodes = page.items
+    private func triggerLoadEpisodes(seasonId: String, seriesId: String? = nil, reset: Bool) {
+        if reset {
+            episodesTask?.cancel()
+            episodesTask = Task {
+                await loadEpisodes(seasonId: seasonId, seriesId: seriesId, reset: true)
+            }
+        } else {
+            guard !isLoadingEpisodes else { return }
+            episodesTask = Task {
+                await loadEpisodes(seasonId: seasonId, seriesId: seriesId, reset: false)
+            }
         }
     }
 
-    private func toggleFavorite() async {
-        guard let api = appState.api else { return }
-        let next = !isFavorite
-        isFavorite = next
-        try? await api.setFavorite(itemId: itemId, isFavorite: next)
+    private func loadEpisodes(seasonId: String, seriesId: String? = nil, reset: Bool) async {
+        guard let api = appState.api, let sid = seriesId ?? activeItem?.seriesId ?? activeItem?.id else { return }
+        if !reset && isLoadingEpisodes { return }
+
+        episodesRequestID &+= 1
+        let reqID = episodesRequestID
+        let sessionID = appState.sessionID
+
+        if reset {
+            episodes = []
+            episodesTotalCount = 0
+        }
+
+        isLoadingEpisodes = true
+        defer {
+            if episodesRequestID == reqID {
+                isLoadingEpisodes = false
+            }
+        }
+
+        let start = reset ? 0 : episodes.count
+        if let page = try? await api.fetchEpisodes(seriesId: sid, seasonId: seasonId, startIndex: start, limit: 100) {
+            guard episodesRequestID == reqID,
+                  !Task.isCancelled,
+                  appState.sessionID == sessionID else { return }
+            if reset {
+                self.episodes = page.items
+            } else {
+                let existingIds = Set(self.episodes.map(\.id))
+                self.episodes.append(contentsOf: page.items.filter { !existingIds.contains($0.id) })
+            }
+            self.episodesTotalCount = max(page.totalRecordCount, self.episodes.count)
+        }
     }
 
-    private func togglePlayed() async {
+    private func toggleFavorite(desiredState: Bool? = nil) async {
         guard let api = appState.api else { return }
-        let next = !isPlayed
-        isPlayed = next
-        try? await api.setPlayed(itemId: itemId, played: next)
+        let sessionID = appState.sessionID
+        let targetState = desiredState ?? !isFavorite
+        favoriteMutationVersion &+= 1
+        let version = favoriteMutationVersion
+
+        isFavorite = targetState
+        actionErrorMessage = nil
+        failedActionRetry = nil
+
+        do {
+            try await api.setFavorite(itemId: itemId, isFavorite: targetState)
+            guard favoriteMutationVersion == version, appState.sessionID == sessionID else { return }
+            confirmedFavorite = targetState
+        } catch {
+            guard favoriteMutationVersion == version, appState.sessionID == sessionID else { return }
+            isFavorite = confirmedFavorite
+            actionErrorMessage = "更新收藏状态失败：\(error.localizedDescription)"
+            failedActionRetry = {
+                Task { await toggleFavorite(desiredState: targetState) }
+            }
+        }
+    }
+
+    private func togglePlayed(desiredState: Bool? = nil) async {
+        guard let api = appState.api else { return }
+        let sessionID = appState.sessionID
+        let targetState = desiredState ?? !isPlayed
+        playedMutationVersion &+= 1
+        let version = playedMutationVersion
+
+        isPlayed = targetState
+        actionErrorMessage = nil
+        failedActionRetry = nil
+
+        do {
+            try await api.setPlayed(itemId: itemId, played: targetState)
+            guard playedMutationVersion == version, appState.sessionID == sessionID else { return }
+            confirmedPlayed = targetState
+        } catch {
+            guard playedMutationVersion == version, appState.sessionID == sessionID else { return }
+            isPlayed = confirmedPlayed
+            actionErrorMessage = "更新已看状态失败：\(error.localizedDescription)"
+            failedActionRetry = {
+                Task { await togglePlayed(desiredState: targetState) }
+            }
+        }
     }
 
     private func formatMinSec(_ seconds: TimeInterval) -> String {

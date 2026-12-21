@@ -93,6 +93,8 @@ struct OSMPhotosLibraryView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var lightboxState: OSMPhotoLightboxState?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var activeRequestID: UInt64 = 0
 
     private var numericLibraryId: Int? {
         OSMAPIClient.numericLibraryId(from: library.id)
@@ -124,8 +126,9 @@ struct OSMPhotosLibraryView: View {
                             ForEach(OSMPhotosTab.allCases) { tab in
                                 let active = selectedTab == tab
                                 Button {
+                                    guard selectedTab != tab else { return }
                                     selectedTab = tab
-                                    Task { await loadCurrentTab(reset: true) }
+                                    triggerTabLoad(reset: true)
                                 } label: {
                                     Text(tab.title)
                                         .font(.subheadline.weight(.semibold))
@@ -186,7 +189,10 @@ struct OSMPhotosLibraryView: View {
             await loadCurrentTab(reset: true)
         }
         .task {
-            await loadCurrentTab(reset: true)
+            triggerTabLoad(reset: true)
+        }
+        .onDisappear {
+            loadTask?.cancel()
         }
     }
 
@@ -211,14 +217,14 @@ struct OSMPhotosLibraryView: View {
                 .submitLabel(.search)
                 .onSubmit {
                     activeSearchQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Task { await loadPhotos(reset: true) }
+                    triggerTabLoad(reset: true)
                 }
             if !searchText.isEmpty {
                 Button {
                     searchText = ""
                     if !activeSearchQuery.isEmpty {
                         activeSearchQuery = ""
-                        Task { await loadPhotos(reset: true) }
+                        triggerTabLoad(reset: true)
                     }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -259,7 +265,7 @@ struct OSMPhotosLibraryView: View {
                     ForEach([("taken_at", "拍摄日期"), ("created_at", "入库日期"), ("random", "随机")], id: \.0) { id, label in
                         Button {
                             sortBy = id
-                            Task { await loadPhotos(reset: true) }
+                            triggerTabLoad(reset: true)
                         } label: {
                             HStack {
                                 Text(label)
@@ -280,7 +286,7 @@ struct OSMPhotosLibraryView: View {
 
                 Button {
                     sortOrder = (sortOrder == "desc") ? "asc" : "desc"
-                    Task { await loadPhotos(reset: true) }
+                    triggerTabLoad(reset: true)
                 } label: {
                     Label(sortOrder == "desc" ? "降序" : "升序", systemImage: sortOrder == "desc" ? "arrow.down" : "arrow.up")
                         .font(.caption.weight(.semibold))
@@ -354,7 +360,7 @@ struct OSMPhotosLibraryView: View {
                         .buttonStyle(.plain)
                         .onAppear {
                             if photo.id == photos.last?.id, hasMore, !isLoading {
-                                Task { await loadPhotos(reset: false) }
+                                triggerTabLoad(reset: false)
                             }
                         }
                     }
@@ -536,48 +542,99 @@ struct OSMPhotosLibraryView: View {
 
     // MARK: - Data Loading
 
+    private func triggerTabLoad(reset: Bool) {
+        if reset {
+            loadTask?.cancel()
+            loadTask = Task {
+                await loadCurrentTab(reset: true)
+            }
+        } else {
+            guard !isLoading else { return }
+            loadTask = Task {
+                await loadCurrentTab(reset: false)
+            }
+        }
+    }
+
     private func loadCurrentTab(reset: Bool) async {
         if isFilteredSubpage || selectedTab == .wall {
             await loadPhotos(reset: reset)
             return
         }
         guard let api = appState.api else { return }
+
+        activeRequestID &+= 1
+        let reqID = activeRequestID
+        let tab = selectedTab
+        let sessionID = appState.sessionID
+
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if activeRequestID == reqID {
+                isLoading = false
+            }
+        }
 
         do {
-            switch selectedTab {
+            switch tab {
             case .wall:
                 break
             case .timeline:
-                timelineMonths = try await api.fetchPhotoTimeline(libraryId: numericLibraryId).items
+                let items = try await api.fetchPhotoTimeline(libraryId: numericLibraryId).items
+                guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
+                timelineMonths = items
             case .people:
-                people = try await api.fetchPhotoPeople(libraryId: numericLibraryId).items
+                let items = try await api.fetchPhotoPeople(libraryId: numericLibraryId).items
+                guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
+                people = items
             case .places:
-                places = try await api.fetchPhotoPlaces(libraryId: numericLibraryId).cities
+                let cities = try await api.fetchPhotoPlaces(libraryId: numericLibraryId).cities
+                guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
+                places = cities
             }
+        } catch is CancellationError {
+            return
         } catch {
+            guard activeRequestID == reqID, appState.sessionID == sessionID else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func loadPhotos(reset: Bool) async {
         guard let api = appState.api else { return }
-        if isLoading && !reset { return }
+        if !reset && isLoading { return }
+
+        activeRequestID &+= 1
+        let reqID = activeRequestID
+        let reqSortBy = sortBy
+        let reqSortOrder = sortOrder
+        let reqQuery = activeSearchQuery
+        let sessionID = appState.sessionID
+
+        if reset {
+            photos = []
+            totalPhotos = 0
+            hasMore = true
+        }
+
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if activeRequestID == reqID {
+                isLoading = false
+            }
+        }
 
         let start = reset ? 0 : photos.count
         do {
             let page = try await api.fetchPhotos(
                 libraryId: numericLibraryId,
-                sort: sortBy,
-                order: sortOrder,
+                sort: reqSortBy,
+                order: reqSortOrder,
                 start: start,
                 limit: 80,
-                searchQuery: activeSearchQuery.isEmpty ? nil : activeSearchQuery,
+                searchQuery: reqQuery.isEmpty ? nil : reqQuery,
                 dateFrom: filter.dateFrom,
                 dateTo: filter.dateTo,
                 personIds: filter.personId.map { [$0] } ?? [],
@@ -585,6 +642,7 @@ struct OSMPhotosLibraryView: View {
                 admin1: filter.admin1,
                 city: filter.city
             )
+            guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
             if reset {
                 photos = page.items
             } else {
@@ -593,7 +651,10 @@ struct OSMPhotosLibraryView: View {
             }
             totalPhotos = page.total
             hasMore = photos.count < page.total && !page.items.isEmpty
+        } catch is CancellationError {
+            return
         } catch {
+            guard activeRequestID == reqID, appState.sessionID == sessionID else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -667,6 +728,8 @@ struct OSMPhotoAssetLightboxView: View {
     @State private var showInfoSheet = false
     @State private var detail: OSMPhotoDetailResponse?
     @State private var isLoadingDetail = false
+    @State private var detailTask: Task<Void, Never>?
+    @State private var detailRequestID: UInt64 = 0
 
     init(photos: [OSMPhotoAsset], initialPhotoId: Int, startSlideshow: Bool = false) {
         self.photos = photos
@@ -765,7 +828,7 @@ struct OSMPhotoAssetLightboxView: View {
 
                         Button {
                             showInfoSheet = true
-                            Task { await loadDetail(photoId: selectedId) }
+                            triggerLoadDetail(photoId: selectedId)
                         } label: {
                             Image(systemName: "info.circle")
                                 .font(.callout.weight(.semibold))
@@ -825,13 +888,15 @@ struct OSMPhotoAssetLightboxView: View {
             }
         }
         .onChange(of: selectedId) { _, newId in
+            detailTask?.cancel()
             detail = nil
             if showInfoSheet {
-                Task { await loadDetail(photoId: newId) }
+                triggerLoadDetail(photoId: newId)
             }
         }
         .onDisappear {
             slideshowTask?.cancel()
+            detailTask?.cancel()
         }
     }
 
@@ -929,11 +994,30 @@ struct OSMPhotoAssetLightboxView: View {
         }
     }
 
+    private func triggerLoadDetail(photoId: Int) {
+        detailTask?.cancel()
+        detailTask = Task {
+            await loadDetail(photoId: photoId)
+        }
+    }
+
     private func loadDetail(photoId: Int) async {
         guard let api = appState.api else { return }
+        detailRequestID &+= 1
+        let reqID = detailRequestID
+        let sessionID = appState.sessionID
         isLoadingDetail = true
-        defer { isLoadingDetail = false }
-        detail = try? await api.fetchPhotoDetail(photoId: photoId)
+        defer {
+            if detailRequestID == reqID {
+                isLoadingDetail = false
+            }
+        }
+        let fetched = try? await api.fetchPhotoDetail(photoId: photoId)
+        guard detailRequestID == reqID,
+              !Task.isCancelled,
+              selectedId == photoId,
+              appState.sessionID == sessionID else { return }
+        detail = fetched
     }
 }
 

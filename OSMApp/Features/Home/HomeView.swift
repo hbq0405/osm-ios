@@ -292,6 +292,7 @@ struct HomeView: View {
 
     private func loadHomeData() async {
         guard let api = appState.api else { return }
+        let sessionID = appState.sessionID
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
@@ -302,18 +303,24 @@ struct HomeView: View {
             async let viewsTask = api.fetchLibraryViews()
 
             let (recs, resumes, views) = try await (recTask, resumeTask, viewsTask)
+            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
             self.heroItems = recs.isEmpty ? Array(resumes.prefix(5)) : recs
             self.resumeItems = resumes
             self.libraries = views
 
             var sections: [(library: OSMMediaItem, items: [OSMMediaItem])] = []
             for lib in views.prefix(6) where !["music", "boxsets", "photos"].contains(lib.collectionType?.lowercased() ?? "") {
+                guard !Task.isCancelled, appState.sessionID == sessionID else { return }
                 if let latest = try? await api.fetchLatestItems(parentId: lib.id, limit: 14), !latest.isEmpty {
                     sections.append((lib, latest))
                 }
             }
+            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
             self.latestByLibrary = sections
+        } catch is CancellationError {
+            return
         } catch {
+            guard appState.sessionID == sessionID else { return }
             errorMessage = error.localizedDescription
         }
     }

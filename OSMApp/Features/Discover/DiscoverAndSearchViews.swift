@@ -11,6 +11,7 @@ struct GlobalSearchSheet: View {
     @State private var history: [String] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var searchRequestID: UInt64 = 0
 
     private let columns = [GridItem(.adaptive(minimum: 112, maximum: 170), spacing: 13)]
 
@@ -30,8 +31,9 @@ struct GlobalSearchSheet: View {
                                             .foregroundStyle(OSMTheme.textSecondary)
                                         Spacer()
                                         Button("清空") {
+                                            let scope = appState.preferenceScope
                                             Task {
-                                                await appState.preferencesStore.clearSearchHistory()
+                                                await appState.preferencesStore.clearSearchHistory(scope: scope)
                                                 history = []
                                             }
                                         }
@@ -109,16 +111,21 @@ struct GlobalSearchSheet: View {
                 MediaDetailView(itemId: item.id, initialItem: item)
             }
             .task {
-                history = await appState.preferencesStore.searchHistory()
+                history = await appState.preferencesStore.searchHistory(scope: appState.preferenceScope)
+            }
+            .onDisappear {
+                searchTask?.cancel()
             }
         }
     }
 
     private func scheduleSearch(_ text: String) {
         searchTask?.cancel()
+        searchRequestID &+= 1
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             results = []
+            isSearching = false
             return
         }
         searchTask = Task {
@@ -136,10 +143,23 @@ struct GlobalSearchSheet: View {
 
     private func performSearch(_ term: String) async {
         guard let api = appState.api else { return }
+        searchRequestID &+= 1
+        let reqID = searchRequestID
+        let sessionID = appState.sessionID
+        let scope = appState.preferenceScope
+
         isSearching = true
-        defer { isSearching = false }
-        await appState.preferencesStore.recordSearch(term)
-        history = await appState.preferencesStore.searchHistory()
+        defer {
+            if searchRequestID == reqID {
+                isSearching = false
+            }
+        }
+
+        await appState.preferencesStore.recordSearch(term, scope: scope)
+        let updatedHistory = await appState.preferencesStore.searchHistory(scope: scope)
+        guard searchRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
+        history = updatedHistory
+
         if let page = try? await api.fetchLibraryItems(
             sortBy: "SortName",
             sortOrder: "Ascending",
@@ -147,6 +167,7 @@ struct GlobalSearchSheet: View {
             startIndex: 0,
             limit: 40
         ) {
+            guard searchRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
             results = page.items
         }
     }

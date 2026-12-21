@@ -10,11 +10,37 @@ public struct OSMLibrarySortPreference: Sendable, Codable, Equatable {
     }
 }
 
-/// Persists user playback preferences including:
+/// Stable partition key isolating local preferences (search history, per-season audio lock,
+/// library sort order, and skip behavior) by `(serverId or serverEntry, userId)`.
+public struct OSMPreferenceScope: Sendable, Hashable, Codable {
+    public let key: String
+
+    public static let global = OSMPreferenceScope(key: "global")
+
+    public init(key: String) {
+        self.key = key.isEmpty ? "global" : key
+    }
+
+    public init(serverId: String?, serverEntry: String, userId: String) {
+        let trimmedServerId = serverId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let serverPart = trimmedServerId.isEmpty
+            ? OSMURLNormalizer.normalizeBaseURL(serverEntry).lowercased()
+            : trimmedServerId
+        let userPart = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if serverPart.isEmpty || userPart.isEmpty {
+            self.key = "global"
+        } else {
+            self.key = "\(serverPart)::\(userPart)"
+        }
+    }
+}
+
+/// Persists user playback preferences partitioned by `OSMPreferenceScope`:
 /// - Skip intro/commercial/credits behavior
 /// - `etkn-tv`-style per-series-season **audio track ordinal lock** (remembers "Nth audio track"
 ///   per season across episodes and restarts without trusting inconsistent language tags/indices)
 /// - Per-library sort memory
+/// - Per-account search history
 public actor OSMPlaybackPreferencesStore {
     private let defaults: UserDefaults
     private let skipModeKey = "osm.ios.pref.skipMode.v1"
@@ -30,13 +56,21 @@ public actor OSMPlaybackPreferencesStore {
         }
     }
 
-    public func skipMode() -> OSMSkipMode {
-        let raw = defaults.object(forKey: skipModeKey) as? Int ?? 0
-        return OSMSkipMode(rawValue: raw) ?? .showButton
+    private func storageKey(_ base: String, scope: OSMPreferenceScope) -> String {
+        scope == .global ? base : "\(base).\(scope.key)"
     }
 
-    public func setSkipMode(_ mode: OSMSkipMode) {
-        defaults.set(mode.rawValue, forKey: skipModeKey)
+    public func skipMode(scope: OSMPreferenceScope = .global) -> OSMSkipMode {
+        let key = storageKey(skipModeKey, scope: scope)
+        if let raw = defaults.object(forKey: key) as? Int {
+            return OSMSkipMode(rawValue: raw) ?? .showButton
+        }
+        let fallback = defaults.object(forKey: skipModeKey) as? Int ?? 0
+        return OSMSkipMode(rawValue: fallback) ?? .showButton
+    }
+
+    public func setSkipMode(_ mode: OSMSkipMode, scope: OSMPreferenceScope = .global) {
+        defaults.set(mode.rawValue, forKey: storageKey(skipModeKey, scope: scope))
     }
 
     // MARK: - Per-Season Audio Track Ordinal Lock (from `etkn-tv`)
@@ -45,22 +79,37 @@ public actor OSMPlaybackPreferencesStore {
         "\(seriesId)#S\(seasonNumber)"
     }
 
-    public func lockedAudioOrdinal(seriesId: String, seasonNumber: Int) -> Int? {
-        let map = loadIntMap(forKey: audioOrdinalMapKey)
+    public func lockedAudioOrdinal(
+        seriesId: String,
+        seasonNumber: Int,
+        scope: OSMPreferenceScope = .global
+    ) -> Int? {
+        let map = loadIntMap(forKey: storageKey(audioOrdinalMapKey, scope: scope))
         return map[seasonKey(seriesId: seriesId, seasonNumber: seasonNumber)]
     }
 
-    public func lockAudioOrdinal(_ ordinal: Int, seriesId: String, seasonNumber: Int) {
+    public func lockAudioOrdinal(
+        _ ordinal: Int,
+        seriesId: String,
+        seasonNumber: Int,
+        scope: OSMPreferenceScope = .global
+    ) {
         guard ordinal >= 0 else { return }
-        var map = loadIntMap(forKey: audioOrdinalMapKey)
+        let key = storageKey(audioOrdinalMapKey, scope: scope)
+        var map = loadIntMap(forKey: key)
         map[seasonKey(seriesId: seriesId, seasonNumber: seasonNumber)] = ordinal
-        saveCodable(map, forKey: audioOrdinalMapKey)
+        saveCodable(map, forKey: key)
     }
 
-    public func clearAudioOrdinalLock(seriesId: String, seasonNumber: Int) {
-        var map = loadIntMap(forKey: audioOrdinalMapKey)
+    public func clearAudioOrdinalLock(
+        seriesId: String,
+        seasonNumber: Int,
+        scope: OSMPreferenceScope = .global
+    ) {
+        let key = storageKey(audioOrdinalMapKey, scope: scope)
+        var map = loadIntMap(forKey: key)
         map.removeValue(forKey: seasonKey(seriesId: seriesId, seasonNumber: seasonNumber))
-        saveCodable(map, forKey: audioOrdinalMapKey)
+        saveCodable(map, forKey: key)
     }
 
     /// Resolves the audio stream index to play for an episode, honoring any active
@@ -68,13 +117,14 @@ public actor OSMPlaybackPreferencesStore {
     public func resolveAudioStreamIndex(
         source: OSMMediaSource,
         seriesId: String?,
-        seasonNumber: Int?
+        seasonNumber: Int?,
+        scope: OSMPreferenceScope = .global
     ) -> (streamIndex: Int?, lockedOrdinalMissing: Bool) {
         let audioStreams = source.audioStreams
         guard !audioStreams.isEmpty else { return (nil, false) }
 
         if let seriesId, !seriesId.isEmpty, let seasonNumber,
-           let ordinal = lockedAudioOrdinal(seriesId: seriesId, seasonNumber: seasonNumber) {
+           let ordinal = lockedAudioOrdinal(seriesId: seriesId, seasonNumber: seasonNumber, scope: scope) {
             if audioStreams.indices.contains(ordinal) {
                 return (audioStreams[ordinal].index, false)
             }
@@ -94,8 +144,12 @@ public actor OSMPlaybackPreferencesStore {
 
     // MARK: - Per-Library Sort Persistence
 
-    public func sortPreference(for libraryId: String) -> OSMLibrarySortPreference {
-        guard let data = defaults.data(forKey: librarySortMapKey),
+    public func sortPreference(
+        for libraryId: String,
+        scope: OSMPreferenceScope = .global
+    ) -> OSMLibrarySortPreference {
+        let key = storageKey(librarySortMapKey, scope: scope)
+        guard let data = defaults.data(forKey: key),
               let map = try? JSONDecoder().decode([String: OSMLibrarySortPreference].self, from: data),
               let saved = map[libraryId] else {
             return OSMLibrarySortPreference()
@@ -103,32 +157,38 @@ public actor OSMPlaybackPreferencesStore {
         return saved
     }
 
-    public func setSortPreference(_ pref: OSMLibrarySortPreference, for libraryId: String) {
+    public func setSortPreference(
+        _ pref: OSMLibrarySortPreference,
+        for libraryId: String,
+        scope: OSMPreferenceScope = .global
+    ) {
+        let key = storageKey(librarySortMapKey, scope: scope)
         var map: [String: OSMLibrarySortPreference] = [:]
-        if let data = defaults.data(forKey: librarySortMapKey),
+        if let data = defaults.data(forKey: key),
            let existing = try? JSONDecoder().decode([String: OSMLibrarySortPreference].self, from: data) {
             map = existing
         }
         map[libraryId] = pref
-        saveCodable(map, forKey: librarySortMapKey)
+        saveCodable(map, forKey: key)
     }
 
     // MARK: - Search History
 
-    public func searchHistory() -> [String] {
-        defaults.stringArray(forKey: searchHistoryKey) ?? []
+    public func searchHistory(scope: OSMPreferenceScope = .global) -> [String] {
+        defaults.stringArray(forKey: storageKey(searchHistoryKey, scope: scope)) ?? []
     }
 
-    public func recordSearch(_ term: String) {
+    public func recordSearch(_ term: String, scope: OSMPreferenceScope = .global) {
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        var list = searchHistory().filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        let key = storageKey(searchHistoryKey, scope: scope)
+        var list = searchHistory(scope: scope).filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
         list.insert(trimmed, at: 0)
-        defaults.set(Array(list.prefix(15)), forKey: searchHistoryKey)
+        defaults.set(Array(list.prefix(15)), forKey: key)
     }
 
-    public func clearSearchHistory() {
-        defaults.removeObject(forKey: searchHistoryKey)
+    public func clearSearchHistory(scope: OSMPreferenceScope = .global) {
+        defaults.removeObject(forKey: storageKey(searchHistoryKey, scope: scope))
     }
 
     private func loadIntMap(forKey key: String) -> [String: Int] {

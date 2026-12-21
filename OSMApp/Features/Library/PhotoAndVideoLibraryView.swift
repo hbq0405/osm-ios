@@ -51,6 +51,8 @@ struct PhotoAndVideoLibraryView: View {
     @State private var hasMore = true
     @State private var folderFallbackUsed = false
     @State private var activeLightbox: PhotoLightboxLaunch?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var activeRequestID: UInt64 = 0
 
     private var isPhotosLibrary: Bool {
         library.collectionType?.lowercased() == "photos"
@@ -133,7 +135,10 @@ struct PhotoAndVideoLibraryView: View {
             await reload(reset: true)
         }
         .task {
-            await reload(reset: true)
+            triggerReload(reset: true)
+        }
+        .onDisappear {
+            loadTask?.cancel()
         }
     }
 
@@ -144,8 +149,9 @@ struct PhotoAndVideoLibraryView: View {
                     ForEach(BrowseMode.allCases, id: \.self) { mode in
                         let active = browseMode == mode
                         Button {
+                            guard browseMode != mode else { return }
                             browseMode = mode
-                            Task { await reload(reset: true) }
+                            triggerReload(reset: true)
                         } label: {
                             Label(
                                 mode.rawValue,
@@ -171,7 +177,7 @@ struct PhotoAndVideoLibraryView: View {
                     ForEach([("DateCreated", "最新入库"), ("SortName", "名称"), ("Random", "随机")], id: \.0) { id, label in
                         Button {
                             sortBy = id
-                            Task { await reload(reset: true) }
+                            triggerReload(reset: true)
                         } label: {
                             HStack {
                                 Text(label)
@@ -189,7 +195,7 @@ struct PhotoAndVideoLibraryView: View {
 
                 Button {
                     sortOrder = (sortOrder == "Descending") ? "Ascending" : "Descending"
-                    Task { await reload(reset: true) }
+                    triggerReload(reset: true)
                 } label: {
                     Label(sortOrder == "Descending" ? "降序" : "升序", systemImage: sortOrder == "Descending" ? "arrow.down" : "arrow.up")
                         .font(.caption.weight(.semibold))
@@ -378,50 +384,85 @@ struct PhotoAndVideoLibraryView: View {
 
     private func triggerPaginationIfNeeded(for item: OSMMediaItem) {
         if item.id == items.last?.id, hasMore, !isLoading {
-            Task { await reload(reset: false) }
+            triggerReload(reset: false)
+        }
+    }
+
+    private func triggerReload(reset: Bool) {
+        if reset {
+            loadTask?.cancel()
+            loadTask = Task {
+                await reload(reset: true)
+            }
+        } else {
+            guard !isLoading else { return }
+            loadTask = Task {
+                await reload(reset: false)
+            }
         }
     }
 
     private func reload(reset: Bool) async {
         guard let api = appState.api else { return }
-        if isLoading && !reset { return }
+        if !reset && isLoading { return }
+
+        activeRequestID &+= 1
+        let reqID = activeRequestID
+        let reqMode = browseMode
+        let reqSortBy = sortBy
+        let reqSortOrder = sortOrder
+        let sessionID = appState.sessionID
+
+        if reset {
+            items = []
+            totalCount = 0
+            hasMore = true
+        }
+
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if activeRequestID == reqID {
+                isLoading = false
+            }
+        }
 
         let start = reset ? 0 : items.count
         var page: OSMItemsPage<OSMMediaItem>?
 
-        if (browseMode == .folders || (isNested && !isPhotoAlbum)) && !folderFallbackUsed {
+        if (reqMode == .folders || (isNested && !isPhotoAlbum)) && !folderFallbackUsed {
             if let folderPage = try? await api.fetchLibraryFolders(
                 libraryId: library.id,
                 folderId: folderId,
-                sortBy: sortBy,
-                sortOrder: sortOrder,
+                sortBy: reqSortBy,
+                sortOrder: reqSortOrder,
                 startIndex: start,
                 limit: 60
             ) {
                 page = folderPage
             } else {
+                guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
                 folderFallbackUsed = true
             }
         }
 
         if page == nil {
             let parent = folderId ?? library.id
-            let recursive = !isNested && browseMode == .all
+            let recursive = !isNested && reqMode == .all
             let includeTypes: String? = isNested
                 ? nil
                 : (isPhotosLibrary ? "Photo,PhotoAlbum,Video" : "Video,Series,Photo,PhotoAlbum")
             page = try? await api.fetchLibraryItems(
                 parentId: parent,
                 includeItemTypes: includeTypes,
-                sortBy: sortBy,
-                sortOrder: sortOrder,
+                sortBy: reqSortBy,
+                sortOrder: reqSortOrder,
                 startIndex: start,
                 limit: 60,
                 recursive: recursive
             )
         }
+
+        guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
 
         if let page {
             if reset {

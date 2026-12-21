@@ -369,4 +369,429 @@ struct OSMCoreTests {
         #expect(resp.cues[0].end == 3500)
         #expect(resp.cues[0].text.contains("你好"))
     }
+
+    // MARK: - 7. HTTPS Default, Private Host Detection & Origin-Isolated Media Headers
+
+    @Test("Defaults bare hostnames to HTTPS while preserving explicit LAN HTTP")
+    func defaultHTTPSAndExplicitHTTP() {
+        #expect(OSMURLNormalizer.normalizeBaseURL("media.example.com") == "https://media.example.com")
+        #expect(OSMURLNormalizer.normalizeBaseURL("media.example.com:8443/") == "https://media.example.com:8443")
+        #expect(OSMURLNormalizer.normalizeBaseURL("http://192.168.1.10:8097/") == "http://192.168.1.10:8097")
+        #expect(OSMURLNormalizer.normalizeBaseURL("https://osm.example.com/sub/") == "https://osm.example.com/sub")
+
+        #expect(OSMURLNormalizer.isPrivateOrLocalHost("192.168.1.20") == true)
+        #expect(OSMURLNormalizer.isPrivateOrLocalHost("10.0.0.5") == true)
+        #expect(OSMURLNormalizer.isPrivateOrLocalHost("100.88.1.2") == true)
+        #expect(OSMURLNormalizer.isPrivateOrLocalHost("nas.local") == true)
+        #expect(OSMURLNormalizer.isPrivateOrLocalHost("localhost") == true)
+        #expect(OSMURLNormalizer.isPrivateOrLocalHost("media.example.com") == false)
+    }
+
+    @Test("Enforces strict same-origin redirects and blocks downgrades or port/host changes")
+    func sameOriginRedirectValidation() throws {
+        let base = try #require(URL(string: "https://media.example.com:8443/api/tv/Users/Me"))
+        let sameOriginPath = try #require(URL(string: "https://media.example.com:8443/api/tv/Users/Me/"))
+        let downgrade = try #require(URL(string: "http://media.example.com:8443/api/tv/Users/Me"))
+        let portChange = try #require(URL(string: "https://media.example.com:9443/api/tv/Users/Me"))
+        let crossHost = try #require(URL(string: "https://attacker.example/api/tv/Users/Me"))
+        let userInfo = try #require(URL(string: "https://user:pass@media.example.com:8443/api/tv/Users/Me"))
+
+        #expect(OSMURLNormalizer.isTrustedSameOriginRedirect(from: base, to: sameOriginPath) == true)
+        #expect(OSMURLNormalizer.isTrustedSameOriginRedirect(from: base, to: downgrade) == false)
+        #expect(OSMURLNormalizer.isTrustedSameOriginRedirect(from: base, to: portChange) == false)
+        #expect(OSMURLNormalizer.isTrustedSameOriginRedirect(from: base, to: crossHost) == false)
+        #expect(OSMURLNormalizer.isTrustedSameOriginRedirect(from: base, to: userInfo) == false)
+    }
+
+    @Test("Isolates credentials on external ISO and audio targets while keeping 115-compatible User-Agent")
+    func originIsolatedMediaHeaders() throws {
+        let identity = OSMClientIdentity(deviceId: "dev-1", deviceName: "iPhone")
+        let serverBase = "https://osm.example.com:8443"
+
+        // 1. Same-origin regular stream -> keeps token & UA
+        let regularURL = try #require(URL(string: "https://osm.example.com:8443/api/tv/Videos/1/stream"))
+        let regularHeaders = OSMPlaybackAddressResolver.mediaRequestHeaders(
+            for: regularURL,
+            serverBaseURL: serverBase,
+            identity: identity,
+            token: "secret-tok"
+        )
+        #expect(regularHeaders["X-Emby-Token"] == "secret-tok")
+        #expect(regularHeaders["User-Agent"] == identity.userAgent)
+
+        // 2. Same-origin ISO -> keeps token & UA
+        let sameOriginISO = OSMMediaSource(id: "iso-local", path: "/api/tv/Videos/2/disc.iso", container: "iso")
+        let sameOriginISOURL = try OSMPlaybackAddressResolver.resolveStreamURL(
+            source: sameOriginISO,
+            serverBaseURL: serverBase,
+            token: "secret-tok",
+            userId: "u-1"
+        )
+        let sameOriginISOHeaders = OSMPlaybackAddressResolver.mediaRequestHeaders(
+            for: sameOriginISOURL,
+            serverBaseURL: serverBase,
+            identity: identity,
+            token: "secret-tok"
+        )
+        #expect(sameOriginISOHeaders["X-Emby-Token"] == "secret-tok")
+        #expect(sameOriginISOHeaders["User-Agent"] == identity.userAgent)
+
+        // 3. External ISO -> strips X-Emby-Token and device headers, preserves User-Agent
+        let externalISO = OSMMediaSource(id: "iso-ext", path: "https://cdn115.example.net/movie.iso", container: "iso")
+        let externalISOURL = try OSMPlaybackAddressResolver.resolveStreamURL(
+            source: externalISO,
+            serverBaseURL: serverBase,
+            token: "secret-tok",
+            userId: "u-1"
+        )
+        #expect(!externalISOURL.absoluteString.contains("secret-tok"))
+        let externalISOHeaders = OSMPlaybackAddressResolver.mediaRequestHeaders(
+            for: externalISOURL,
+            serverBaseURL: serverBase,
+            identity: identity,
+            token: "secret-tok"
+        )
+        #expect(externalISOHeaders["X-Emby-Token"] == nil)
+        #expect(externalISOHeaders["X-Emby-Device-Id"] == nil)
+        #expect(externalISOHeaders["User-Agent"] == identity.userAgent)
+        #expect(externalISOHeaders.count == 1)
+
+        // 4. External audio direct link -> only User-Agent
+        let externalAudioURL = try #require(URL(string: "https://cdn.music.example/track.flac"))
+        let externalAudioHeaders = OSMPlaybackAddressResolver.mediaRequestHeaders(
+            for: externalAudioURL,
+            serverBaseURL: serverBase,
+            identity: identity,
+            token: "secret-tok"
+        )
+        #expect(externalAudioHeaders["X-Emby-Token"] == nil)
+        #expect(externalAudioHeaders["User-Agent"] == identity.userAgent)
+    }
+
+    // MARK: - 8. Credentialed Redirect Blocking & Dynamic Endpoint Change Propagation
+
+    @Test("Blocks cross-origin and HTTP downgrade redirects on credentialed API and browser-session requests")
+    func blocksUntrustedCredentialedRedirects() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockRedirectURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+        let identity = OSMClientIdentity(deviceId: "dev-redirect", deviceName: "iPhone")
+
+        MockRedirectURLProtocol.reset()
+        MockRedirectURLProtocol.handler = { request in
+            let url = try #require(request.url)
+            if url.host == "evil.example.com" || url.scheme == "http" {
+                Issue.record("Credentials leaked to untrusted redirect target: \(url.absoluteString)")
+            }
+            if url.path.contains("/AuthenticateByName") {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 302,
+                    httpVersion: nil,
+                    headerFields: ["Location": "http://osm.example.com/api/tv/Users/AuthenticateByName"]
+                )!
+                return (resp, Data())
+            }
+            if url.path.contains("/browser-session") {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 302,
+                    httpVersion: nil,
+                    headerFields: ["Location": "https://evil.example.com/steal"]
+                )!
+                return (resp, Data())
+            }
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 302,
+                httpVersion: nil,
+                headerFields: ["Location": "https://osm.example.com:9999/api/tv/Users/Me"]
+            )!
+            return (resp, Data())
+        }
+
+        let client = OSMAPIClient(
+            serverEntry: "https://osm.example.com",
+            identity: identity,
+            accessToken: "super-secret-token",
+            userId: "u-1",
+            session: mockSession
+        )
+
+        await #expect(throws: OSMAPIError.self) {
+            _ = try await client.authenticate(username: "alice", password: "secret-password")
+        }
+        await #expect(throws: OSMAPIError.self) {
+            _ = try await client.fetchCurrentUser()
+        }
+        await #expect(throws: OSMAPIError.self) {
+            _ = try await client.issueBrowserSessionCookies()
+        }
+
+        // Verify none of the untrusted redirect destinations were ever contacted.
+        let requestedURLs = MockRedirectURLProtocol.recordedURLs()
+        #expect(requestedURLs.allSatisfy { $0.host == "osm.example.com" && $0.scheme == "https" && $0.port == nil })
+    }
+
+    @Test("Publishes verified dynamic-port endpoint changes and throttles non-forced invalidation")
+    func routeResolverPublishesEndpointChangesAndThrottles() async throws {
+        actor EndpointTracker {
+            var updates: [String] = []
+            var port = 23456
+            func record(_ ep: String) { updates.append(ep) }
+            func nextPort() -> Int {
+                let current = port
+                port += 1
+                return current
+            }
+        }
+
+        let tracker = EndpointTracker()
+        let resolver = OSMServerRouteResolver(
+            ttl: 120,
+            minReprobeInterval: 10,
+            onEndpointChange: { _, newEndpoint in
+                Task { await tracker.record(newEndpoint) }
+            }
+        ) { _ in
+            let p = await tracker.nextPort()
+            return OSMProbedInstance(
+                address: "https://direct.media.example.com:\(p)",
+                serverId: "srv-dyn",
+                serverName: "Dynamic OSM"
+            )
+        }
+
+        await resolver.restore(entry: "https://media.example.com", serverId: "srv-dyn")
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        let first = try await resolver.endpoint(for: "https://media.example.com", now: t0)
+        #expect(first == "https://direct.media.example.com:23456")
+
+        // First non-forced invalidation succeeds; immediate second one within 10s is throttled.
+        let inv1 = await resolver.invalidate(entry: "https://media.example.com", failedTarget: first, force: false, now: t0.addingTimeInterval(1))
+        #expect(inv1 == true)
+        let second = try await resolver.endpoint(for: "https://media.example.com", now: t0.addingTimeInterval(2))
+        #expect(second == "https://direct.media.example.com:23457")
+
+        let inv2Throttled = await resolver.invalidate(entry: "https://media.example.com", failedTarget: second, force: false, now: t0.addingTimeInterval(4))
+        #expect(inv2Throttled == false)
+
+        let inv3AfterWindow = await resolver.invalidate(entry: "https://media.example.com", failedTarget: second, force: false, now: t0.addingTimeInterval(15))
+        #expect(inv3AfterWindow == true)
+
+        try? await Task.sleep(for: .milliseconds(30))
+        let updates = await tracker.updates
+        #expect(updates.contains("https://direct.media.example.com:23456"))
+        #expect(updates.contains("https://direct.media.example.com:23457"))
+    }
+
+    // MARK: - 9. Session Persistence Semantics & Account-Scoped Preferences
+
+    @Test("Distinguishes keepSignedIn (token-only default), opt-in savePassword, and ephemeral sessions")
+    func sessionStorePersistenceModes() async throws {
+        let suiteName = "osm.tests.session.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        let secrets = InMemorySecretStorage()
+        let account = OSMSavedAccount(
+            serverEntry: "https://osm.example.com",
+            serverId: "srv-1",
+            serverName: "Home OSM",
+            userId: "user-a",
+            username: "Alice"
+        )
+
+        // 1. Default keepSignedIn = true, savePassword = false -> persists token only, never password.
+        let store1 = OSMSessionStore(suiteName: suiteName, secrets: secrets)
+        try await store1.save(
+            account: account,
+            token: "tok-a",
+            password: "raw-password",
+            keepSignedIn: true,
+            savePassword: false
+        )
+        let store1Reloaded = OSMSessionStore(suiteName: suiteName, secrets: secrets)
+        let restored1 = await store1Reloaded.activeAccount()
+        #expect(restored1?.account.id == account.id)
+        #expect(restored1?.token == "tok-a")
+        #expect(await store1Reloaded.rememberedPassword(for: account) == nil)
+
+        // 2. Opt-in savePassword = true -> persists password in Keychain.
+        try await store1Reloaded.save(
+            account: account,
+            token: "tok-a2",
+            password: "raw-password",
+            keepSignedIn: true,
+            savePassword: true
+        )
+        #expect(await store1Reloaded.rememberedPassword(for: account) == "raw-password")
+
+        // 3. Ephemeral session (keepSignedIn = false) -> relaunch must NOT restore account, token, or password.
+        try await store1Reloaded.save(
+            account: account,
+            token: "tok-ephemeral",
+            password: "raw-password",
+            keepSignedIn: false,
+            savePassword: true
+        )
+        let storeAfterRelaunch = OSMSessionStore(suiteName: suiteName, secrets: secrets)
+        #expect(await storeAfterRelaunch.activeAccount() == nil)
+        #expect(await storeAfterRelaunch.savedAccounts().isEmpty)
+        #expect(await storeAfterRelaunch.token(for: account) == nil)
+        #expect(await storeAfterRelaunch.rememberedPassword(for: account) == nil)
+
+        // 4. clearToken removes stale token & active ID while retaining account for re-auth guidance.
+        try await storeAfterRelaunch.save(
+            account: account,
+            token: "tok-expired",
+            keepSignedIn: true,
+            savePassword: false
+        )
+        await storeAfterRelaunch.clearToken(for: account.id)
+        #expect(await storeAfterRelaunch.activeAccount() == nil)
+        #expect(await storeAfterRelaunch.token(for: account) == nil)
+        #expect(await storeAfterRelaunch.savedAccounts().count == 1)
+    }
+
+    @Test("Partitions search history, library sort, audio track lock, and skip mode by server and user")
+    func scopedPreferencesIsolation() async {
+        let suiteName = "osm.tests.prefs.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        let store = OSMPlaybackPreferencesStore(suiteName: suiteName)
+        let scopeA = OSMPreferenceScope(serverId: "srv-1", serverEntry: "https://a.example", userId: "admin")
+        let scopeB = OSMPreferenceScope(serverId: "srv-1", serverEntry: "https://a.example", userId: "guest")
+        let scopeOtherServer = OSMPreferenceScope(serverId: "srv-2", serverEntry: "https://b.example", userId: "admin")
+
+        await store.recordSearch("沙丘", scope: scopeA)
+        await store.recordSearch("柯南", scope: scopeB)
+        #expect(await store.searchHistory(scope: scopeA) == ["沙丘"])
+        #expect(await store.searchHistory(scope: scopeB) == ["柯南"])
+        #expect(await store.searchHistory(scope: scopeOtherServer).isEmpty)
+
+        await store.lockAudioOrdinal(2, seriesId: "series-1", seasonNumber: 1, scope: scopeA)
+        await store.lockAudioOrdinal(0, seriesId: "series-1", seasonNumber: 1, scope: scopeOtherServer)
+        #expect(await store.lockedAudioOrdinal(seriesId: "series-1", seasonNumber: 1, scope: scopeA) == 2)
+        #expect(await store.lockedAudioOrdinal(seriesId: "series-1", seasonNumber: 1, scope: scopeB) == nil)
+        #expect(await store.lockedAudioOrdinal(seriesId: "series-1", seasonNumber: 1, scope: scopeOtherServer) == 0)
+
+        await store.setSortPreference(OSMLibrarySortPreference(sortBy: "DoubanRating", sortOrder: "Descending"), for: "lib-1", scope: scopeA)
+        #expect(await store.sortPreference(for: "lib-1", scope: scopeA).sortBy == "DoubanRating")
+        #expect(await store.sortPreference(for: "lib-1", scope: scopeB).sortBy == "DateCreated")
+
+        await store.setSkipMode(.autoSkip, scope: scopeA)
+        await store.setSkipMode(.disabled, scope: scopeB)
+        #expect(await store.skipMode(scope: scopeA) == .autoSkip)
+        #expect(await store.skipMode(scope: scopeB) == .disabled)
+    }
+}
+
+private final class InMemorySecretStorage: OSMSecretStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: String] = [:]
+
+    func save(secret: String, forKey key: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        storage[key] = secret
+    }
+
+    func load(forKey key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[key]
+    }
+
+    func delete(forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: key)
+    }
+}
+
+private final class MockRedirectURLProtocol: URLProtocol, @unchecked Sendable {
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+        var urls: [URL] = []
+    }
+
+    private static let state = State()
+
+    static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))? {
+        get {
+            state.lock.lock(); defer { state.lock.unlock() }
+            return state.handler
+        }
+        set {
+            state.lock.lock(); defer { state.lock.unlock() }
+            state.handler = newValue
+        }
+    }
+
+    static func reset() {
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        state.handler = nil
+        state.urls = []
+    }
+
+    static func recordedURLs() -> [URL] {
+        state.lock.lock()
+        defer { state.lock.unlock() }
+        return state.urls
+    }
+
+    private let cancelLock = NSLock()
+    private var isStopped = false
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        if let url = request.url {
+            Self.state.lock.lock()
+            Self.state.urls.append(url)
+            Self.state.lock.unlock()
+        }
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            if (300...399).contains(response.statusCode),
+               let loc = response.value(forHTTPHeaderField: "Location"),
+               let base = request.url,
+               let redirectURL = URL(string: loc, relativeTo: base)?.absoluteURL {
+                var redirectReq = request
+                redirectReq.url = redirectURL
+                client?.urlProtocol(self, wasRedirectedTo: redirectReq, redirectResponse: response)
+                // If the session delegate declines the redirect (completionHandler(nil)),
+                // CFNetwork does not call stopLoading() and expects the original 3xx response to complete.
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
+                    guard let self else { return }
+                    self.cancelLock.lock()
+                    let stopped = self.isStopped
+                    self.cancelLock.unlock()
+                    guard !stopped else { return }
+                    self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    self.client?.urlProtocol(self, didLoad: data)
+                    self.client?.urlProtocolDidFinishLoading(self)
+                }
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {
+        cancelLock.lock()
+        isStopped = true
+        cancelLock.unlock()
+    }
 }

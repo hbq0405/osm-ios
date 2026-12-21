@@ -15,6 +15,7 @@ struct OSMFullScreenPlayerView: View {
     @State private var session = OSMPlayerSession()
     @State private var controlsVisible = true
     @State private var hideControlsTask: Task<Void, Never>?
+    @State private var openTask: Task<Void, Never>?
     @State private var showStatsHUD = false
     @State private var showTrackSheet = false
     @State private var isScrubbing = false
@@ -130,7 +131,7 @@ struct OSMFullScreenPlayerView: View {
                         .foregroundStyle(.white.opacity(0.8))
                         .multilineTextAlignment(.center)
                     Button("重试") {
-                        Task { await openPlayback() }
+                        startOpenPlayback()
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -219,16 +220,18 @@ struct OSMFullScreenPlayerView: View {
                 .presentationBackground(.ultraThinMaterial)
         }
         .task {
-            await openPlayback()
+            startOpenPlayback()
             scheduleAutoHide()
         }
         .onDisappear {
             hideControlsTask?.cancel()
+            openTask?.cancel()
+            openTask = nil
             if isLongPressSpeedBoost {
                 isLongPressSpeedBoost = false
                 session.setRate(preBoostRate)
             }
-            Task { await session.stopAndReport() }
+            session.stopAndReportNonBlocking()
         }
     }
 
@@ -419,10 +422,10 @@ struct OSMFullScreenPlayerView: View {
 
     private var closePlayerButton: some View {
         Button {
-            Task {
-                await session.stopAndReport()
-                dismiss()
-            }
+            openTask?.cancel()
+            openTask = nil
+            session.stopAndReportNonBlocking()
+            dismiss()
         } label: {
             Image(systemName: "chevron.down")
                 .font(.headline.weight(.bold))
@@ -434,12 +437,18 @@ struct OSMFullScreenPlayerView: View {
 
     private var diagnosticsMetaRow: some View {
         HStack(spacing: 6) {
+            let mode = session.diagnostics.decodeMode
+            let modeColor: Color = switch mode {
+            case .hardware: appState.accentColor
+            case .software: OSMTheme.amber
+            case .unknown: .white.opacity(0.75)
+            }
             Label(
-                session.diagnostics.isHardwareAccelerated ? "硬解" : "软解",
-                systemImage: session.diagnostics.isHardwareAccelerated ? "cpu.fill" : "cpu"
+                session.diagnostics.shortDecodeBadge,
+                systemImage: mode == .hardware ? "cpu.fill" : "cpu"
             )
             .font(.caption2.weight(.bold))
-            .foregroundStyle(session.diagnostics.isHardwareAccelerated ? appState.accentColor : OSMTheme.amber)
+            .foregroundStyle(modeColor)
             .fixedSize(horizontal: true, vertical: false)
 
             Text("· \(session.diagnostics.dynamicRange)")
@@ -487,7 +496,7 @@ struct OSMFullScreenPlayerView: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(appState.accentColor)
             Text("引擎：AetherEngine")
-            Text("视频解码：\(session.diagnostics.videoDecoder)")
+            Text("视频解码：\(session.diagnostics.displayVideoDecoder)")
             if !session.diagnostics.audioDecoder.isEmpty {
                 Text("音频管线：\(session.diagnostics.audioDecoder)")
             }
@@ -654,12 +663,20 @@ struct OSMFullScreenPlayerView: View {
         }
     }
 
+    private func startOpenPlayback() {
+        openTask?.cancel()
+        openTask = Task {
+            await openPlayback()
+        }
+    }
+
     private func openPlayback() async {
         guard let api = appState.api else { return }
         await session.open(
             item: launch.item,
             api: api,
             prefs: appState.preferencesStore,
+            preferenceScope: appState.preferenceScope,
             preferredSourceId: launch.preferredSourceId,
             startFromBeginning: launch.startFromBeginning
         )

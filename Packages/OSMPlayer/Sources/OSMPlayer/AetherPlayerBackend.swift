@@ -13,7 +13,7 @@ import SwiftUI
 /// - Origin-scoped `X-Emby-Token` + redirect-preserved `User-Agent` (zero-403 115 302 direct play!)
 /// - Live `$activeVideoDecoder` & `$activeAudioDecoder` stats readout
 @MainActor
-public final class AetherPlayerBackend {
+public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     public let engine: AetherEngine
 
     public var onStatusChange: ((OSMPlaybackStatus) -> Void)?
@@ -83,7 +83,7 @@ public final class AetherPlayerBackend {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] decoder in
                 guard let self else { return }
-                self.diagnostics.videoDecoder = decoder ?? "VideoToolbox (HW)"
+                self.diagnostics.videoDecoder = decoder?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 self.onDiagnosticsChange?(self.diagnostics)
             }
             .store(in: &cancellables)
@@ -197,6 +197,9 @@ public final class AetherPlayerBackend {
     }
 
     public func load(_ request: OSMPlaybackLoadRequest) async throws {
+        diagnostics = OSMPlayerDiagnostics()
+        onDiagnosticsChange?(diagnostics)
+
         var options = LoadOptions()
         options.httpHeaders = request.httpHeaders
         if !request.suppressNativeSubtitles, let subId = request.initialSubtitleTrackId, subId >= 0 {

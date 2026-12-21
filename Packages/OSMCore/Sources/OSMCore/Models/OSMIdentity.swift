@@ -24,6 +24,10 @@ public struct OSMClientIdentity: Sendable, Codable, Equatable {
         self.userAgent = userAgent ?? "OSM-iOS/\(appVersion) (\(deviceName))"
     }
 
+    public var nonSensitiveHeaders: [String: String] {
+        ["User-Agent": userAgent]
+    }
+
     public func headers(token: String? = nil) -> [String: String] {
         var result: [String: String] = [
             "User-Agent": userAgent,
@@ -112,7 +116,7 @@ public enum OSMURLNormalizer {
             value.removeLast()
         }
         if !value.isEmpty && !value.lowercased().hasPrefix("http://") && !value.lowercased().hasPrefix("https://") {
-            value = "http://\(value)"
+            value = "https://\(value)"
         }
         return value
     }
@@ -125,8 +129,48 @@ public enum OSMURLNormalizer {
         return effectivePort(lhs) == effectivePort(rhs)
     }
 
+    /// Strict redirect validation for credentialed requests (auth, API, SSE, browser-session).
+    /// Disallows scheme downgrades (HTTPS -> HTTP), cross-host redirects, port changes, and embedded userinfo.
+    public static func isTrustedSameOriginRedirect(from source: URL, to destination: URL) -> Bool {
+        guard let destScheme = destination.scheme?.lowercased(),
+              destScheme == "http" || destScheme == "https",
+              destination.user == nil,
+              destination.password == nil else {
+            return false
+        }
+        return sameOrigin(source, destination)
+    }
+
     public static func effectivePort(_ url: URL) -> Int {
         if let port = url.port { return port }
         return url.scheme?.lowercased() == "https" ? 443 : 80
+    }
+
+    /// Heuristic check to distinguish LAN/loopback/VPN hosts from public domains for UI cleartext warnings.
+    public static func isPrivateOrLocalHost(_ rawHost: String) -> Bool {
+        let trimmed = rawHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !trimmed.isEmpty else { return false }
+
+        if trimmed == "localhost" || trimmed == "::1" || trimmed.hasSuffix(".local") || trimmed.hasSuffix(".lan") || trimmed.hasSuffix(".internal") {
+            return true
+        }
+        if trimmed.hasPrefix("fe80:") || trimmed.hasPrefix("fc") || trimmed.hasPrefix("fd") {
+            return trimmed.contains(":")
+        }
+
+        let octets = trimmed.split(separator: ".").compactMap { Int($0) }
+        if octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) {
+            let a = octets[0], b = octets[1]
+            if a == 10 || a == 127 { return true }
+            if a == 192 && b == 168 { return true }
+            if a == 169 && b == 254 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            // RFC 6598 CGNAT / Tailscale 100.64.0.0/10
+            if a == 100 && (64...127).contains(b) { return true }
+        }
+        return false
     }
 }

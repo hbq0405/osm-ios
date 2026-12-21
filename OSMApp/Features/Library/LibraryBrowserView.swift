@@ -233,6 +233,8 @@ struct LibraryItemsView: View {
     @State private var watchedFilter = ""
     @State private var isLoading = false
     @State private var hasMore = true
+    @State private var loadTask: Task<Void, Never>?
+    @State private var activeRequestID: UInt64 = 0
 
     private let columns = [GridItem(.adaptive(minimum: 112, maximum: 170), spacing: 13)]
 
@@ -285,8 +287,9 @@ struct LibraryItemsView: View {
                         ForEach([("", "全部"), ("IsUnplayed", "未观看"), ("IsPlayed", "已观看"), ("IsFavorite", "收藏")], id: \.0) { code, label in
                             let active = watchedFilter == code
                             Button {
+                                guard watchedFilter != code else { return }
                                 watchedFilter = code
-                                Task { await reload(reset: true) }
+                                triggerReload(reset: true)
                             } label: {
                                 Text(label)
                                     .font(.caption.weight(.semibold))
@@ -334,7 +337,7 @@ struct LibraryItemsView: View {
                         }
                         .onAppear {
                             if item.id == items.last?.id, hasMore, !isLoading {
-                                Task { await reload(reset: false) }
+                                triggerReload(reset: false)
                             }
                         }
                     }
@@ -356,35 +359,73 @@ struct LibraryItemsView: View {
             MediaDetailView(itemId: item.id, initialItem: item)
         }
         .task {
-            let saved = await appState.preferencesStore.sortPreference(for: library.id)
+            let saved = await appState.preferencesStore.sortPreference(for: library.id, scope: appState.preferenceScope)
             sortBy = saved.sortBy
             sortOrder = saved.sortOrder
-            await reload(reset: true)
+            triggerReload(reset: true)
+        }
+        .onDisappear {
+            loadTask?.cancel()
         }
     }
 
     private func saveSortAndReload() async {
         await appState.preferencesStore.setSortPreference(
             OSMLibrarySortPreference(sortBy: sortBy, sortOrder: sortOrder),
-            for: library.id
+            for: library.id,
+            scope: appState.preferenceScope
         )
-        await reload(reset: true)
+        triggerReload(reset: true)
+    }
+
+    private func triggerReload(reset: Bool) {
+        if reset {
+            loadTask?.cancel()
+            loadTask = Task {
+                await reload(reset: true)
+            }
+        } else {
+            guard !isLoading else { return }
+            loadTask = Task {
+                await reload(reset: false)
+            }
+        }
     }
 
     private func reload(reset: Bool) async {
-        guard let api = appState.api, !isLoading else { return }
+        guard let api = appState.api else { return }
+        if !reset && isLoading { return }
+
+        activeRequestID &+= 1
+        let reqID = activeRequestID
+        let reqSortBy = sortBy
+        let reqSortOrder = sortOrder
+        let reqFilter = watchedFilter
+        let sessionID = appState.sessionID
+
+        if reset {
+            items = []
+            totalCount = 0
+            hasMore = true
+        }
+
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if activeRequestID == reqID {
+                isLoading = false
+            }
+        }
 
         let start = reset ? 0 : items.count
         if let page = try? await api.fetchLibraryItems(
             parentId: library.id,
-            sortBy: sortBy,
-            sortOrder: sortOrder,
-            filters: watchedFilter.isEmpty ? nil : watchedFilter,
+            sortBy: reqSortBy,
+            sortOrder: reqSortOrder,
+            filters: reqFilter.isEmpty ? nil : reqFilter,
             startIndex: start,
             limit: 42
         ) {
+            guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
             if reset {
                 items = page.items
             } else {

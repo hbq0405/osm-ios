@@ -1,0 +1,81 @@
+name: iOS CI & Release Verification
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  core-tests-and-lint:
+    name: OSMCore Unit Tests & Script Lint
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16.3+ Toolchain
+        run: |
+          XCODE_APP="$(ls -d /Applications/Xcode_16.[3-9]*.app /Applications/Xcode_2*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$XCODE_APP" ]]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Run OSMCore Swift Testing Suite
+        working-directory: Packages/OSMCore
+        run: swift test
+
+      - name: Lint Shell Script & Info.plist
+        run: |
+          bash -n scripts/build-ipa.sh
+          plutil -lint OSMApp/Resources/Info.plist
+          git diff --check
+
+  ios-release-archive:
+    name: Unsigned iOS Release Archive & IPA Check
+    runs-on: macos-15
+    needs: core-tests-and-lint
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16.3+ Toolchain
+        run: |
+          XCODE_APP="$(ls -d /Applications/Xcode_16.[3-9]*.app /Applications/Xcode_2*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$XCODE_APP" ]]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build Unsigned IPA with Locked SPM Pins
+        env:
+          OSM_IOS_BUILD_ROOT: ${{ runner.temp }}/osm-ios-build
+        run: |
+          mkdir -p "${{ runner.temp }}/logs"
+          ./scripts/build-ipa.sh 2>&1 | tee "${{ runner.temp }}/logs/build-ipa.log"
+
+      - name: Verify IPA Bundle Metadata
+        run: |
+          IPA_FILE="$(ls -t "${{ runner.temp }}/osm-ios-build/ipa/"*.ipa | head -n 1)"
+          echo "Checking IPA: $IPA_FILE"
+          unzip -tq "$IPA_FILE"
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          unzip -q "$IPA_FILE" -d "$VERIFY_DIR"
+          APP_DIR="$VERIFY_DIR/Payload/OSM.app"
+          lipo -info "$APP_DIR/OSM"
+          plutil -p "$APP_DIR/Info.plist" | grep -E "MinimumOSVersion|CFBundleShortVersionString|UIBackgroundModes" || true
+
+      - name: Upload Build Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-archive-log
+          path: ${{ runner.temp }}/logs/build-ipa.log
+          if-no-files-found: ignore

@@ -57,6 +57,8 @@ struct MusicLibraryView: View {
     @State private var tracks: [OSMMediaItem] = []
     @State private var folders: [OSMMusicGroup] = []
     @State private var totalTracks = 0
+    @State private var loadTask: Task<Void, Never>?
+    @State private var activeRequestID: UInt64 = 0
 
     private let albumColumns = [GridItem(.adaptive(minimum: 145, maximum: 200), spacing: 14)]
     private let artistColumns = [GridItem(.adaptive(minimum: 100, maximum: 135), spacing: 14)]
@@ -71,8 +73,9 @@ struct MusicLibraryView: View {
                         ForEach(MusicLibraryTab.allCases) { tab in
                             let active = selectedTab == tab
                             Button {
+                                guard selectedTab != tab else { return }
                                 selectedTab = tab
-                                Task { await loadCurrentTab(reset: true) }
+                                triggerLoad(reset: true)
                             } label: {
                                 Text(tab.title)
                                     .font(.subheadline.weight(.semibold))
@@ -131,7 +134,10 @@ struct MusicLibraryView: View {
             await loadCurrentTab(reset: true)
         }
         .task {
-            await loadCurrentTab(reset: true)
+            triggerLoad(reset: true)
+        }
+        .onDisappear {
+            loadTask?.cancel()
         }
     }
 
@@ -151,7 +157,7 @@ struct MusicLibraryView: View {
                     ForEach([("DateCreated", "最新入库"), ("SortName", "名称"), ("Random", "随机")], id: \.0) { id, label in
                         Button {
                             sortBy = id
-                            Task { await loadCurrentTab(reset: true) }
+                            triggerLoad(reset: true)
                         } label: {
                             HStack {
                                 Text(label)
@@ -169,7 +175,7 @@ struct MusicLibraryView: View {
 
                 Button {
                     sortOrder = (sortOrder == "Descending") ? "Ascending" : "Descending"
-                    Task { await loadCurrentTab(reset: true) }
+                    triggerLoad(reset: true)
                 } label: {
                     Label(sortOrder == "Descending" ? "降序" : "升序", systemImage: sortOrder == "Descending" ? "arrow.down" : "arrow.up")
                         .font(.caption.weight(.semibold))
@@ -303,7 +309,7 @@ struct MusicLibraryView: View {
                         .buttonStyle(.plain)
                         .onAppear {
                             if group.id == items.last?.id, items.count < totalGroups, !isLoading {
-                                Task { await loadCurrentTab(reset: false) }
+                                triggerLoad(reset: false)
                             }
                         }
                     }
@@ -340,7 +346,7 @@ struct MusicLibraryView: View {
                         .buttonStyle(.plain)
                         .onAppear {
                             if artist.id == items.last?.id, items.count < totalGroups, !isLoading {
-                                Task { await loadCurrentTab(reset: false) }
+                                triggerLoad(reset: false)
                             }
                         }
                     }
@@ -369,7 +375,7 @@ struct MusicLibraryView: View {
                         }
                         .onAppear {
                             if hasMore, track.id == items.last?.id, !isLoading {
-                                Task { await loadCurrentTab(reset: false) }
+                                triggerLoad(reset: false)
                             }
                         }
                     }
@@ -400,7 +406,7 @@ struct MusicLibraryView: View {
                         .buttonStyle(.plain)
                         .onAppear {
                             if video.id == items.last?.id, items.count < totalTracks, !isLoading {
-                                Task { await loadCurrentTab(reset: false) }
+                                triggerLoad(reset: false)
                             }
                         }
                     }
@@ -454,17 +460,61 @@ struct MusicLibraryView: View {
         }
     }
 
+    private func triggerLoad(reset: Bool) {
+        if reset {
+            loadTask?.cancel()
+            loadTask = Task {
+                await loadCurrentTab(reset: true)
+            }
+        } else {
+            guard !isLoading else { return }
+            loadTask = Task {
+                await loadCurrentTab(reset: false)
+            }
+        }
+    }
+
     private func loadCurrentTab(reset: Bool) async {
         guard let api = appState.api else { return }
-        if isLoading && !reset { return }
+        if !reset && isLoading { return }
+
+        activeRequestID &+= 1
+        let reqID = activeRequestID
+        let tab = selectedTab
+        let reqSortBy = sortBy
+        let reqSortOrder = sortOrder
+        let sessionID = appState.sessionID
+
+        if reset {
+            switch tab {
+            case .recommended:
+                break
+            case .albums, .artists, .playlists:
+                groups = []
+                totalGroups = 0
+            case .songs, .videos:
+                tracks = []
+                totalTracks = 0
+            case .folders:
+                folders = []
+                tracks = []
+                totalTracks = 0
+            }
+        }
+
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if activeRequestID == reqID {
+                isLoading = false
+            }
+        }
 
         do {
-            switch selectedTab {
+            switch tab {
             case .recommended:
                 let resp = try await api.fetchMusicRecommended(parentId: library.id)
+                guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
                 latestAlbums = resp.latest
                 recentTracks = resp.recent
                 frequentTracks = resp.frequent
@@ -472,12 +522,13 @@ struct MusicLibraryView: View {
                 let start = reset ? 0 : groups.count
                 let resp = try await api.fetchMusicGroups(
                     parentId: library.id,
-                    tab: selectedTab.rawValue,
-                    sortBy: sortBy,
-                    sortOrder: sortOrder,
+                    tab: tab.rawValue,
+                    sortBy: reqSortBy,
+                    sortOrder: reqSortOrder,
                     startIndex: start,
                     limit: 60
                 )
+                guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
                 if reset {
                     groups = resp.items
                 } else {
@@ -491,18 +542,20 @@ struct MusicLibraryView: View {
                     tab: "playlists",
                     limit: 100
                 )
+                guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
                 groups = resp.playlists.isEmpty ? resp.items : resp.playlists
                 totalGroups = resp.totalRecordCount
             case .songs, .videos:
                 let start = reset ? 0 : tracks.count
                 let resp = try await api.fetchMusicTracks(
                     parentId: library.id,
-                    tab: selectedTab.rawValue,
-                    sortBy: sortBy,
-                    sortOrder: sortOrder,
+                    tab: tab.rawValue,
+                    sortBy: reqSortBy,
+                    sortOrder: reqSortOrder,
                     startIndex: start,
                     limit: 80
                 )
+                guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
                 if reset {
                     tracks = resp.items
                 } else {
@@ -516,11 +569,15 @@ struct MusicLibraryView: View {
                     tab: "folders",
                     limit: 100
                 )
+                guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
                 folders = resp.folders
                 tracks = resp.items
                 totalTracks = resp.totalRecordCount
             }
+        } catch is CancellationError {
+            return
         } catch {
+            guard activeRequestID == reqID, appState.sessionID == sessionID else { return }
             errorMessage = error.localizedDescription
         }
     }

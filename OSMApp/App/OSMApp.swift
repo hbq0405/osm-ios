@@ -37,6 +37,7 @@ struct OSMRootContainerView: View {
                 }
             } else if appState.isLoggedIn {
                 OSMMainShellView()
+                    .id(appState.sessionID)
             } else {
                 LoginView()
             }
@@ -46,6 +47,7 @@ struct OSMRootContainerView: View {
             set: { appState.activePlayback = $0 }
         )) { launch in
             OSMFullScreenPlayerView(launch: launch)
+                .id(launch.id)
                 .environment(appState)
         }
         .sheet(isPresented: Binding(
@@ -53,6 +55,7 @@ struct OSMRootContainerView: View {
             set: { appState.searchPresented = $0 }
         )) {
             GlobalSearchSheet()
+                .id(appState.sessionID)
                 .environment(appState)
         }
         .sheet(item: Binding(
@@ -60,6 +63,7 @@ struct OSMRootContainerView: View {
             set: { appState.activeWebBridge = $0 }
         )) { dest in
             OSMWebBridgeSheet(destination: dest)
+                .id("\(appState.sessionID?.uuidString ?? "none")-\(dest.id.uuidString)")
                 .environment(appState)
         }
         .sheet(isPresented: Binding(
@@ -85,6 +89,7 @@ struct OSMRootContainerView: View {
             NavigationStack {
                 LoginView(
                     initialServerURL: appState.addAccountModalServerURL,
+                    initialUsername: appState.addAccountModalUsername,
                     isModalSheet: true
                 )
                 .environment(appState)

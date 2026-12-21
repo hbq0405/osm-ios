@@ -46,21 +46,37 @@ public struct OSMProbedInstance: Sendable, Equatable {
 /// strictly blocking untrusted redirect targets so tokens never leak.
 public actor OSMServerRouteResolver {
     public typealias ProbeHandler = @Sendable (_ entry: String) async throws -> OSMProbedInstance
+    public typealias EndpointChangeHandler = @Sendable (_ entry: String, _ endpoint: String) -> Void
 
     private struct RouteEntry {
         let entry: String
         let serverId: String
         var target: String?
         var checkedAt: Date?
+        var lastInvalidatedAt: Date?
+        var lastNotifiedTarget: String?
     }
 
     private let ttl: TimeInterval
+    private let minReprobeInterval: TimeInterval
     private let probe: ProbeHandler
+    private var onEndpointChange: EndpointChangeHandler?
     private var routes: [String: RouteEntry] = [:]
 
-    public init(ttl: TimeInterval = 120, probe: @escaping ProbeHandler) {
+    public init(
+        ttl: TimeInterval = 120,
+        minReprobeInterval: TimeInterval = 5,
+        onEndpointChange: EndpointChangeHandler? = nil,
+        probe: @escaping ProbeHandler
+    ) {
         self.ttl = ttl
+        self.minReprobeInterval = minReprobeInterval
+        self.onEndpointChange = onEndpointChange
         self.probe = probe
+    }
+
+    public func setEndpointChangeHandler(_ handler: EndpointChangeHandler?) {
+        self.onEndpointChange = handler
     }
 
     /// Validates a public `/api/health` redirect target against `etkn-tv`'s strict rules:
@@ -111,13 +127,22 @@ public actor OSMServerRouteResolver {
         let normalized = OSMURLNormalizer.normalizeBaseURL(entry)
         guard !serverId.isEmpty, normalized.lowercased().hasPrefix("https://") else { return }
         if routes[normalized] == nil {
-            routes[normalized] = RouteEntry(entry: normalized, serverId: serverId, target: nil, checkedAt: nil)
+            routes[normalized] = RouteEntry(
+                entry: normalized,
+                serverId: serverId,
+                target: nil,
+                checkedAt: nil,
+                lastInvalidatedAt: nil,
+                lastNotifiedTarget: nil
+            )
         }
     }
 
     public func register(entry: String, instance: OSMProbedInstance) throws {
         let normalized = OSMURLNormalizer.normalizeBaseURL(entry)
-        if normalized != instance.address {
+        if !instance.serverId.isEmpty && normalized.lowercased().hasPrefix("https://") {
+            restore(entry: normalized, serverId: instance.serverId)
+        } else if normalized != instance.address {
             guard !instance.serverId.isEmpty else {
                 throw OSMServerRouteError.missingServerIdentity
             }
@@ -130,9 +155,14 @@ public actor OSMServerRouteResolver {
             routes[normalized] = route
             throw OSMServerRouteError.serverIdentityMismatch(expected: route.serverId, actual: instance.serverId)
         }
+        let changed = route.lastNotifiedTarget != instance.address
         route.target = instance.address
         route.checkedAt = Date()
+        route.lastNotifiedTarget = instance.address
         routes[normalized] = route
+        if changed {
+            onEndpointChange?(normalized, instance.address)
+        }
     }
 
     public func endpoint(for entry: String, failedTarget: String? = nil, now: Date = Date()) async throws -> String {
@@ -143,6 +173,7 @@ public actor OSMServerRouteResolver {
         if let failedTarget, route.target == failedTarget {
             route.target = nil
             route.checkedAt = nil
+            route.lastInvalidatedAt = now
             routes[normalized] = route
         }
         if let cached = route.target, let checkedAt = route.checkedAt, now.timeIntervalSince(checkedAt) < ttl {
@@ -155,17 +186,36 @@ public actor OSMServerRouteResolver {
             routes[normalized] = route
             throw OSMServerRouteError.serverIdentityMismatch(expected: route.serverId, actual: instance.serverId)
         }
+        let changed = route.lastNotifiedTarget != instance.address
         route.target = instance.address
         route.checkedAt = now
+        route.lastNotifiedTarget = instance.address
         routes[normalized] = route
+        if changed {
+            onEndpointChange?(normalized, instance.address)
+        }
         return instance.address
     }
 
-    public func invalidate(entry: String, failedTarget: String) {
+    @discardableResult
+    public func invalidate(
+        entry: String,
+        failedTarget: String,
+        force: Bool = true,
+        now: Date = Date()
+    ) -> Bool {
         let normalized = OSMURLNormalizer.normalizeBaseURL(entry)
-        guard var route = routes[normalized], route.target == failedTarget else { return }
+        guard var route = routes[normalized] else { return false }
+        if let current = route.target, current != failedTarget {
+            return false
+        }
+        if !force, let lastInv = route.lastInvalidatedAt, now.timeIntervalSince(lastInv) < minReprobeInterval {
+            return false
+        }
         route.target = nil
         route.checkedAt = nil
+        route.lastInvalidatedAt = now
         routes[normalized] = route
+        return true
     }
 }

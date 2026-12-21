@@ -211,10 +211,14 @@ struct ManageAndProfileView: View {
 
     private func loadAdminTelemetry() async {
         guard appState.isAdmin, let api = appState.api else { return }
+        let sessionID = appState.sessionID
         async let usage = api.fetchSystemResourceUsage()
         async let subs = api.fetchSubscriptionOverview()
-        resourceUsage = try? await usage
-        subscriptionOverview = try? await subs
+        let loadedUsage = try? await usage
+        let loadedSubs = try? await subs
+        guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+        resourceUsage = loadedUsage
+        subscriptionOverview = loadedSubs
     }
 
     private func formatBytes(_ bytes: Int64) -> String {

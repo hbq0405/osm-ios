@@ -1,49 +1,59 @@
 # OSM iOS / iPadOS
 
-OneStop Media（OSM）官方原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI** 构建，主打**手机端零转码原生硬解**与一站式随身影院管理体验。
+OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI** 构建，聚焦原生影音播放、多账号与多服务器管理以及一站式媒体库体验。
 
 ## 核心特性
 
-### 1. 原生硬解播放（`OSMPlayer`）
-- **核心引擎 — AetherEngine**：基于 FFmpeg 解复用 + Apple **VideoToolbox 硬件解码**（H.264 / HEVC Main10 / AV1）与 `dav1d` 兜底，支持原生 **HDR10 / HLG / Dolby Vision** 直出、Dolby Atmos、蓝光 `.iso`（读取 OSM `BlurayPlaylist`），以及外挂/内封文本与 PGS 图形字幕。
-- **115 直链 302 零转码适配**：统一客户端 `User-Agent` 全程跟随 302 重定向透传，同时 `X-Emby-Token` 严格仅发往 OSM 源站不外泄。
-- **完整 OSM 独家播控能力**：
+### 1. 视频与音频播放（`OSMPlayer` / `AVPlayer`）
+- **视频引擎 — AetherEngine（锁定 `7.84.0`）**：基于 FFmpeg 解复用与 Apple **VideoToolbox**（H.264 / HEVC Main10 / AV1，软件回退如 `dav1d`/libavcodec）构建，支持开启 HDR10 / HLG / Dolby Vision 渲染链路、蓝光 `.iso`（读取 OSM `BlurayPlaylist`），以及内封/外挂文本、PGS 图形字幕与 OSM 服务端 AI 实时字幕翻译。
+  - **机型与真机边界说明**：实际硬解覆盖（如 AV1 硬解需 A17 Pro / M3 及以上芯片）、HDR / Dolby Vision 显示与空间音频 / Dolby Atmos 输出（取决于上游默认配置、解码链路及外接音频设备能力）均需以真机实测为准，不能以模拟器结果替代。
+- **源站凭证隔离与 115 302 兼容**：
+  - 视频首次请求按目标地址与已验证 OSM 服务端 origin 严格隔离：同源流携带认证头，外部 `.iso` 或第三方直链仅发送非敏感 `User-Agent`，不外发 `X-Emby-Token`。
+  - 统一客户端 `User-Agent` 供 115 302 直链兼容；AetherEngine 在 302 跨源跳转时剥离鉴权头并保留 `User-Agent`。音乐播放使用系统 `AVPlayer`（独立于 Aether 管线，不支持的封装/编码自动回落服务端 FLAC 转码）。
+- **OSM 专属播控能力**：
   - 片头 / 广告贴片 / 下集预告 / 片尾彩色进度区间与一键/自动跳过
-  - 内置高帧率弹幕渲染层（Canvas 绘制）
-  - 实时硬解诊断 HUD（展示 VideoToolbox 硬解状态、音频管线、动态范围）
-  - 分季「第 N 音轨序号锁定」（切集/重启自动沿用，与 `etkn-tv` 对齐）
-  - 字幕时间偏移调节、长按 2× 倍速、播放进度心跳上报
+  - 内置 Canvas 弹幕渲染层、字幕时间偏移与字号调节、长按 2× 倍速
+  - 实时解码诊断 HUD（未检出前显示「待检测」，如实区分硬解 / 软解）
+  - 分季「第 N 音轨序号锁定」（按账号与服务器分区持久化，与 `etkn-tv` 对齐）
+  - 播放开始 / 进度心跳 / 停止上报（会话同步消费，避免重复或错配）
 
 ### 2. 原生视觉与双端自适应（`OSMDesignSystem`）
 - **OSM 翡翠玻璃美学**：深石墨暗底 + OSM 翡翠松石绿强调色，支持跟随服务端主题色与 OLED 纯黑模式。
 - **iPhone**：4 + 1 悬浮玻璃胶囊底栏 + 右侧独立圆形全局搜索入口。
 - **iPad**：原生 `NavigationSplitView` 侧栏工作台 + 自适应多列网格。
 
-### 3. OSM 专属协议对齐（`OSMCore`）
-- 统一 `X-Emby-Token` 认证（Keychain 加密存放，不落盘密码），支持多服务器与多账号切换。
-- 支持 OSM **Cloudflare HTTPS 动态端口自动跟踪**与服务器身份校验（`direct.<host>` / `direct-<host>` / 同主机换端口）。
-- 接入 `/api/tv/Users/{user_id}/Home/Events` 前台 **SSE 实时更新**。
-- 管理员自动解锁 Bento 容器负载仪表盘、订阅/洗版总览，以及通过 `/api/tv/auth/browser-session` 免登桥接的低频管理后台工作台。
+### 3. OSM 协议、安全与多账号隔离（`OSMCore`）
+- **默认 HTTPS 与同源凭证策略**：登录页默认启用 HTTPS（仍可显式关闭以连接受信任局域网 HTTP，并附明文传输提示）；认证、常规 API、SSE 与浏览器会话签发统一禁止跨源/降级自动重定向。
+- **清晰的会话持久化策略**：
+  - **保持登录**（默认开启）：仅在系统 Keychain 加密保存 Access Token（**默认不保存原密码**），关闭后为临时会话，重启 App 不恢复。
+  - **记住密码**（默认关闭）：仅在用户显式开启后将原密码加密存入本机 Keychain，用于令牌失效后的一键重登。
+- **多账号与动态端口**：
+  - 账号切换先验证目标用户与服务器身份后再原子切换并重建视图树，失败时完整保留当前会话不串号；搜索历史、分季音轨锁、媒体库排序与跳过偏好均按 `(服务器, 用户)` 独立分区。
+  - 支持 OSM **Cloudflare HTTPS 动态端口自动跟踪**与服务器身份校验（`direct.<host>` / `direct-<host>` / 同主机换端口），动态端点变更同步刷新 API、海报/照片与 SSE 推送。
+  - 管理员后台 Web Bridge 使用非持久化隔离 `WKWebsiteDataStore` 与同源导航限制，签发失败直接报错，杜绝跨账号 Cookie 复用。
 
 ## 目录结构
 
 ```text
 .
-├── project.yml                  # XcodeGen 工程配置（iOS 17.4+, iPhone + iPad）
+├── project.yml                  # XcodeGen 工程配置（运行目标 iOS 17.4+, iPhone + iPad）
 ├── Packages/
 │   ├── OSMCore/                 # 纯 Swift 网络、协议模型、Keychain、SSE、路由与单元测试
 │   ├── OSMDesignSystem/         # 翡翠玻璃主题色板、海报/续播/Bento 组件
-│   └── OSMPlayer/               # AetherEngine 硬解后端、弹幕、字幕层与实时翻译
-├── OSMApp/                      # SwiftUI 主应用（首页、媒体库、详情、全屏播放器、探索、管理）
-└── scripts/
-    └── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）
+│   └── OSMPlayer/               # AetherEngine 硬解后端、弹幕、字幕层、实时翻译与锁文件
+├── OSMApp/                      # SwiftUI 主应用（首页、媒体库、音乐、照片、详情、播放器、管理）
+├── scripts/
+│   └── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）
+└── .github/workflows/ci.yml     # 单元测试、脚本校验与 iOS Release Archive 验收 CI
 ```
 
 ## 本地构建与测试
 
 ### 环境要求
-- macOS + Xcode（含 iOS SDK）
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
+- **编译工具链**：macOS + **Xcode 16.3+**（Swift 6.1+ 工具链，因 `AetherEngine 7.84.0` 要求 `swift-tools-version: 6.1`；本仓库已通过 **Xcode 27.3** 与 **XcodeGen 2.49.1** 验证）
+- **运行部署目标**：iOS / iPadOS **17.4+**（与编译所需 Xcode 版本独立）
+- **工程生成工具**：[XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
+- **ATS 说明**：为兼容自建局域网/公网 IP 的 HTTP 媒体服务与部分第三方直链，工程保留了 `NSAllowsArbitraryLoads`，由客户端协议层默认 HTTPS 与严格重定向校验保障登录与接口凭证安全。
 
 ### 运行协议层单元测试
 ```bash
@@ -53,10 +63,12 @@ cd Packages/OSMCore && swift test
 ### 生成 Xcode 工程并调试
 ```bash
 xcodegen generate
+mkdir -p OSM.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+cp Packages/OSMPlayer/Package.resolved OSM.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 open OSM.xcodeproj
 ```
 
-### 打包未签名 `.ipa`（支持将缓存与产物输出至外置盘/NAS）
+### 打包未签名 `.ipa`（支持外部目录缓存，且永不删除用户自定义 DerivedData）
 ```bash
 ./scripts/build-ipa.sh
 
@@ -64,6 +76,8 @@ open OSM.xcodeproj
 OSM_IOS_BUILD_ROOT=/path/to/external/osm-ios ./scripts/build-ipa.sh
 ```
 
-## 第三方开源许可说明
+## 许可与第三方开源声明
 
-详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目仓库尚未附加独立开源分发许可证前，默认保留全部权利（All Rights Reserved）；公开发布二进制或源码前请确认最终项目许可意图，并随分发产物提供第三方组件声明。
+
+第三方依赖与许可证详情见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

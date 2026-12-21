@@ -10,6 +10,7 @@ struct OSMServerAccountSwitcherSheet: View {
 
     @State private var switchingAccountId: String?
     @State private var errorMessage: String?
+    @State private var reauthAccount: OSMSavedAccount?
 
     private var servers: [OSMSavedServer] {
         appState.savedServers
@@ -20,9 +21,26 @@ struct OSMServerAccountSwitcherSheet: View {
             List {
                 if let errorMessage {
                     Section {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(OSMTheme.crimson)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(OSMTheme.crimson)
+                            if let reauthAccount {
+                                Button {
+                                    let serverEntry = reauthAccount.serverEntry
+                                    let username = reauthAccount.username
+                                    dismiss()
+                                    Task { @MainActor in
+                                        try? await Task.sleep(for: .milliseconds(250))
+                                        appState.presentAddAccount(forServer: serverEntry, username: username)
+                                    }
+                                } label: {
+                                    Label("重新登录 \(reauthAccount.username)", systemImage: "key.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(appState.accentColor)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -186,11 +204,17 @@ struct OSMServerAccountSwitcherSheet: View {
 
     private func switchTo(_ account: OSMSavedAccount) async {
         errorMessage = nil
+        reauthAccount = nil
         switchingAccountId = account.id
         defer { switchingAccountId = nil }
         do {
             try await appState.quickLogin(account: account)
             dismiss()
+        } catch let apiError as OSMAPIError {
+            if case .unauthorized = apiError {
+                reauthAccount = account
+            }
+            errorMessage = apiError.localizedDescription
         } catch {
             errorMessage = error.localizedDescription
         }

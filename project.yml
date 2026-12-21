@@ -3,7 +3,8 @@ options:
   bundleIdPrefix: com.onestopmedia
   deploymentTarget:
     iOS: "17.4"
-  xcodeVersion: "16.0"
+  # AetherEngine 7.84.0 requires Swift 6.1 tools (Xcode 16.3+), independent of the iOS 17.4 runtime floor.
+  xcodeVersion: "16.3"
   defaultConfig: Release
 
 packages:

@@ -60,21 +60,88 @@ public struct OSMRenderedSubtitleCue: Identifiable, Sendable {
 }
 
 public struct OSMPlayerDiagnostics: Equatable, Sendable {
-    public var videoDecoder: String = "VideoToolbox (HW)"
+    public enum DecodeMode: Equatable, Sendable {
+        case unknown
+        case hardware
+        case software
+    }
+
+    public var videoDecoder: String = ""
     public var audioDecoder: String = ""
     public var dynamicRange: String = "SDR"
     public var sourceDynamicRange: String = ""
     public var container: String = ""
-    public var isHardwareAccelerated: Bool {
-        let lower = videoDecoder.lowercased()
-        if lower.contains("(sw)") || lower.contains("software") || lower.contains("dav1d") || lower.contains("libavcodec") {
-            return false
+
+    public var decodeMode: DecodeMode {
+        let trimmed = videoDecoder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .unknown }
+        let lower = trimmed.lowercased()
+        if lower.contains("(sw)") || lower.contains("software") || lower.contains("dav1d") || lower.contains("libavcodec") || lower.contains("ffmpeg") {
+            return .software
         }
-        return true
+        if lower.contains("videotoolbox") || lower.contains("(hw)") || lower.contains("hardware") {
+            return .hardware
+        }
+        return .unknown
+    }
+
+    public var isHardwareAccelerated: Bool {
+        decodeMode == .hardware
+    }
+
+    public var displayVideoDecoder: String {
+        let trimmed = videoDecoder.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "待检测" : trimmed
+    }
+
+    public var shortDecodeBadge: String {
+        switch decodeMode {
+        case .hardware: return "硬解"
+        case .software: return "软解"
+        case .unknown: return "待检测"
+        }
     }
 
     public init() {}
 }
+
+/// Abstract backend interface for `OSMPlayerSession` (implemented by `AetherPlayerBackend` in production
+/// and mockable in unit tests).
+@MainActor
+public protocol OSMPlayerBackendProtocol: AnyObject {
+    var onStatusChange: ((OSMPlaybackStatus) -> Void)? { get set }
+    var onTimeChange: ((TimeInterval, TimeInterval) -> Void)? { get set }
+    var onDiagnosticsChange: ((OSMPlayerDiagnostics) -> Void)? { get set }
+    var onTracksChange: (([OSMPlayerTrack], Int?, [OSMPlayerTrack], Int?) -> Void)? { get set }
+    var onSubtitleCuesChange: (([OSMRenderedSubtitleCue]) -> Void)? { get set }
+    var onVideoSizeChange: ((CGSize) -> Void)? { get set }
+
+    func load(_ request: OSMPlaybackLoadRequest) async throws
+    func play()
+    func pause()
+    func togglePlayPause()
+    func stop()
+    func setRate(_ rate: Float)
+    func seek(to seconds: TimeInterval) async
+    func selectAudioTrack(id: Int)
+    func selectSubtitleTrack(id: Int?)
+}
+
+/// Abstract API interface for `OSMPlayerSession` playback lifecycle and reporting
+/// (conformed to by `OSMAPIClient` in production and injectable in unit tests).
+public protocol OSMPlaybackSessionAPI: Sendable {
+    var identity: OSMClientIdentity { get }
+    var accessToken: String { get async }
+    var userId: String { get async }
+    func currentEndpoint() async throws -> String
+    func fetchPlaybackInfo(itemId: String) async throws -> OSMPlaybackInfoResponse
+    func fetchDanmaku(itemId: String, playSessionId: String?) async throws -> OSMDanmakuResponse
+    func reportPlaybackStarted(_ payload: OSMPlaybackReportPayload) async
+    func reportPlaybackProgress(_ payload: OSMPlaybackReportPayload) async
+    func reportPlaybackStopped(_ payload: OSMPlaybackReportPayload) async
+}
+
+extension OSMAPIClient: OSMPlaybackSessionAPI {}
 
 public struct OSMExternalSubtitleRequest: Sendable, Equatable {
     public let url: URL

@@ -7,22 +7,35 @@ struct LoginView: View {
     @Environment(\.dismiss) private var dismiss
 
     var initialServerURL: String? = nil
+    var initialUsername: String? = nil
     var isModalSheet: Bool = false
 
     @State private var serverNameInput = ""
     @State private var host = ""
     @State private var path = ""
     @State private var port = ""
-    @State private var useHTTPS = false
+    @State private var useHTTPS = true
 
     @State private var username = ""
     @State private var password = ""
     @State private var showPassword = false
-    @State private var rememberAccount = true
+    @State private var keepSignedIn = true
+    @State private var savePassword = false
 
     @State private var isLoading = false
     @State private var quickLoggingAccountId: String?
     @State private var errorText: String?
+
+    private var isCleartextPublicHost: Bool {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !useHTTPS, !trimmedHost.isEmpty else { return false }
+        let stripped = trimmedHost
+            .replacingOccurrences(of: "http://", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: "https://", with: "", options: .caseInsensitive)
+            .split(separator: "/").first.map(String.init) ?? trimmedHost
+        let hostOnly = stripped.split(separator: ":").first.map(String.init) ?? stripped
+        return !OSMURLNormalizer.isPrivateOrLocalHost(hostOnly)
+    }
 
     /// Composes canonical server URL from `(host, path, port, useHTTPS)`.
     private var composedServerURL: String {
@@ -192,9 +205,21 @@ struct LoginView: View {
                             .padding(.vertical, 10)
                         }
                         .osmGlassCard(cornerRadius: 16)
+
+                        if !useHTTPS {
+                            Label(
+                                isCleartextPublicHost
+                                    ? "警告：正在使用明文 HTTP 连接非局域网地址，密码与登录令牌将明文传输，建议开启 HTTPS。"
+                                    : "当前使用明文 HTTP 连接（凭证明文传输），请仅在受信任的局域网内使用。",
+                                systemImage: isCleartextPublicHost ? "exclamationmark.shield.fill" : "lock.open.fill"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(isCleartextPublicHost ? OSMTheme.crimson : OSMTheme.amber)
+                            .padding(.horizontal, 4)
+                        }
                     }
 
-                    // Section 3: Login Credentials (User / Password with eye toggle / Remember Account)
+                    // Section 3: Login Credentials (User / Password with eye toggle / Session persistence)
                     VStack(alignment: .leading, spacing: 8) {
                         Text("登录信息")
                             .font(.caption.weight(.semibold))
@@ -239,16 +264,45 @@ struct LoginView: View {
                             rowDivider
 
                             HStack {
-                                Text("记住账号")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(OSMTheme.textPrimary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("保持登录")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(OSMTheme.textPrimary)
+                                    Text(keepSignedIn ? "在钥匙串保存登录令牌，关闭则为临时会话" : "临时会话：重启 App 后不自动恢复")
+                                        .font(.caption2)
+                                        .foregroundStyle(OSMTheme.textSecondary)
+                                }
                                 Spacer()
-                                Toggle("", isOn: $rememberAccount)
+                                Toggle("", isOn: $keepSignedIn)
                                     .labelsHidden()
                                     .tint(appState.accentColor)
+                                    .onChange(of: keepSignedIn) { _, newValue in
+                                        if !newValue { savePassword = false }
+                                    }
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
+
+                            if keepSignedIn {
+                                rowDivider
+
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("记住密码")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(OSMTheme.textPrimary)
+                                        Text("默认不保存原密码；开启后将加密存于本机钥匙串")
+                                            .font(.caption2)
+                                            .foregroundStyle(OSMTheme.textSecondary)
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: $savePassword)
+                                        .labelsHidden()
+                                        .tint(appState.accentColor)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                            }
                         }
                         .osmGlassCard(cornerRadius: 16)
                     }
@@ -350,8 +404,9 @@ struct LoginView: View {
                 }
                 applyServerURL(appState.lastServerEntry, customName: matched?.serverName ?? "")
             }
-            rememberAccount = appState.rememberAccountDefault
-            username = ""
+            keepSignedIn = appState.rememberAccountDefault
+            savePassword = keepSignedIn && appState.savePasswordDefault
+            username = initialUsername ?? ""
             password = ""
         }
         .toolbar {
@@ -395,7 +450,7 @@ struct LoginView: View {
             host = ""
             path = ""
             port = ""
-            useHTTPS = false
+            useHTTPS = true
             return
         }
         let normalized = OSMURLNormalizer.normalizeBaseURL(trimmed)
@@ -452,7 +507,8 @@ struct LoginView: View {
                 serverEntry: targetURL,
                 username: username.trimmingCharacters(in: .whitespacesAndNewlines),
                 password: password,
-                rememberAccount: rememberAccount,
+                keepSignedIn: keepSignedIn,
+                savePassword: keepSignedIn && savePassword,
                 customServerName: trimmedName.isEmpty ? nil : trimmedName
             )
             if isModalSheet { dismiss() }
@@ -472,6 +528,13 @@ struct LoginView: View {
         do {
             try await appState.quickLogin(account: account)
             if isModalSheet { dismiss() }
+        } catch let apiError as OSMAPIError {
+            if case .unauthorized = apiError {
+                applyServerURL(account.serverEntry, customName: account.serverName)
+                username = account.username
+                password = ""
+            }
+            errorText = apiError.localizedDescription
         } catch {
             errorText = error.localizedDescription
         }

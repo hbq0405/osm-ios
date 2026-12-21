@@ -4,6 +4,7 @@ public enum OSMAPIError: LocalizedError, Sendable, Equatable {
     case invalidURL(String)
     case unauthorized(String)
     case forbidden(String)
+    case untrustedRedirect(String)
     case httpError(statusCode: Int, message: String)
     case decodingError(String)
     case transportError(String)
@@ -16,6 +17,8 @@ public enum OSMAPIError: LocalizedError, Sendable, Equatable {
             return msg.isEmpty ? "登录已失效，请重新登录" : msg
         case .forbidden(let msg):
             return msg.isEmpty ? "当前账号没有权限执行该操作" : msg
+        case .untrustedRedirect:
+            return "服务器重定向到未核验的地址，已拦截以保护凭据安全"
         case .httpError(let code, let msg):
             return msg.isEmpty ? "服务器返回错误 (\(code))" : msg
         case .decodingError(let msg):
@@ -43,6 +46,7 @@ public actor OSMAPIClient {
 
     private let session: URLSession
     private let routeResolver: OSMServerRouteResolver
+    private let redirectDelegate = OSMSameOriginRedirectDelegate()
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
 
@@ -74,6 +78,16 @@ public actor OSMAPIClient {
         }
     }
 
+    public func setEndpointChangeHandler(_ handler: (@Sendable (String) -> Void)?) async {
+        if let handler {
+            await routeResolver.setEndpointChangeHandler { _, endpoint in
+                handler(endpoint)
+            }
+        } else {
+            await routeResolver.setEndpointChangeHandler(nil)
+        }
+    }
+
     public func updateSession(accessToken: String, userId: String, serverId: String? = nil) async {
         self.accessToken = accessToken
         self.userId = userId
@@ -84,6 +98,11 @@ public actor OSMAPIClient {
 
     public func currentEndpoint() async throws -> String {
         try await routeResolver.endpoint(for: serverEntry)
+    }
+
+    @discardableResult
+    public func invalidateEndpoint(failedTarget: String, force: Bool = false) async -> Bool {
+        await routeResolver.invalidate(entry: serverEntry, failedTarget: failedTarget, force: force)
     }
 
     public var encodedUserPath: String {
@@ -193,6 +212,10 @@ public actor OSMAPIClient {
     /// Calls `POST /api/tv/auth/browser-session` and returns any `Set-Cookie` cookies
     /// so an embedded `WKWebView` can open low-frequency OSM admin pages already signed in.
     public func issueBrowserSessionCookies() async throws -> [HTTPCookie] {
+        try await issueBrowserSessionCookies(isRetryAfterRouteRefresh: false)
+    }
+
+    private func issueBrowserSessionCookies(isRetryAfterRouteRefresh: Bool) async throws -> [HTTPCookie] {
         let base = try await routeResolver.endpoint(for: serverEntry)
         guard let url = URL(string: "\(base)/api/tv/auth/browser-session") else {
             throw OSMAPIError.invalidURL("\(base)/api/tv/auth/browser-session")
@@ -203,13 +226,48 @@ public actor OSMAPIClient {
         for (k, v) in identity.headers(token: accessToken) {
             req.setValue(v, forHTTPHeaderField: k)
         }
-        let (_, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { return [] }
-        guard (200...299).contains(http.statusCode) else {
-            throw OSMAPIError.httpError(statusCode: http.statusCode, message: "建立后台会话失败")
+        do {
+            let (data, resp) = try await session.data(for: req, delegate: redirectDelegate)
+            guard let http = resp as? HTTPURLResponse else {
+                throw OSMAPIError.transportError("服务器响应无效")
+            }
+            if (300...399).contains(http.statusCode) {
+                let location = http.value(forHTTPHeaderField: "Location") ?? ""
+                if !isRetryAfterRouteRefresh,
+                   serverEntry.lowercased().hasPrefix("https://"),
+                   await routeResolver.invalidate(entry: serverEntry, failedTarget: base, force: true),
+                   let refreshed = try? await routeResolver.endpoint(for: serverEntry),
+                   refreshed != base {
+                    return try await issueBrowserSessionCookies(isRetryAfterRouteRefresh: true)
+                }
+                throw OSMAPIError.untrustedRedirect(location)
+            }
+            if http.statusCode == 401 {
+                let detail = (try? decoder.decode(OSMErrorDetailPayload.self, from: data))
+                    .flatMap { $0.detail ?? $0.message } ?? ""
+                throw OSMAPIError.unauthorized(detail)
+            }
+            if http.statusCode == 403 {
+                let detail = (try? decoder.decode(OSMErrorDetailPayload.self, from: data))
+                    .flatMap { $0.detail ?? $0.message } ?? ""
+                throw OSMAPIError.forbidden(detail)
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw OSMAPIError.httpError(statusCode: http.statusCode, message: "建立后台会话失败")
+            }
+            let headerFields = (http.allHeaderFields as? [String: String]) ?? [:]
+            return HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: url)
+        } catch let apiError as OSMAPIError {
+            throw apiError
+        } catch let routeError as OSMServerRouteError {
+            throw routeError
+        } catch {
+            if !isRetryAfterRouteRefresh && base != serverEntry {
+                await routeResolver.invalidate(entry: serverEntry, failedTarget: base, force: true)
+                return try await issueBrowserSessionCookies(isRetryAfterRouteRefresh: true)
+            }
+            throw OSMAPIError.transportError(error.localizedDescription)
         }
-        let headerFields = (http.allHeaderFields as? [String: String]) ?? [:]
-        return HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: url)
     }
 
     public func logout() async {
@@ -710,12 +768,30 @@ public actor OSMAPIClient {
         }
 
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await session.data(for: req, delegate: redirectDelegate)
             guard let http = resp as? HTTPURLResponse else {
                 throw OSMAPIError.transportError("服务器响应无效")
             }
             if (200...299).contains(http.statusCode) {
                 return data
+            }
+            if (300...399).contains(http.statusCode) {
+                let location = http.value(forHTTPHeaderField: "Location") ?? ""
+                if !isRetryAfterRouteRefresh,
+                   serverEntry.lowercased().hasPrefix("https://"),
+                   await routeResolver.invalidate(entry: serverEntry, failedTarget: base, force: true),
+                   let refreshed = try? await routeResolver.endpoint(for: serverEntry),
+                   refreshed != base {
+                    return try await sendRaw(
+                        method: method,
+                        path: path,
+                        query: query,
+                        bodyData: bodyData,
+                        authenticated: authenticated,
+                        isRetryAfterRouteRefresh: true
+                    )
+                }
+                throw OSMAPIError.untrustedRedirect(location)
             }
             let detail = (try? decoder.decode(OSMErrorDetailPayload.self, from: data))
                 .flatMap { $0.detail ?? $0.message } ?? ""
@@ -728,10 +804,12 @@ public actor OSMAPIClient {
             throw OSMAPIError.httpError(statusCode: http.statusCode, message: detail)
         } catch let apiError as OSMAPIError {
             throw apiError
+        } catch let routeError as OSMServerRouteError {
+            throw routeError
         } catch {
             // If dynamic Cloudflare port changed, invalidate and retry once.
             if !isRetryAfterRouteRefresh && base != serverEntry {
-                await routeResolver.invalidate(entry: serverEntry, failedTarget: base)
+                await routeResolver.invalidate(entry: serverEntry, failedTarget: base, force: true)
                 return try await sendRaw(
                     method: method,
                     path: path,
@@ -743,6 +821,31 @@ public actor OSMAPIClient {
             }
             throw OSMAPIError.transportError(error.localizedDescription)
         }
+    }
+}
+
+/// Shared URLSession task delegate enforcing strict same-origin redirects for credentialed requests
+/// (authentication, API calls, browser-session issuance, and SSE).
+/// Blocks cross-host redirects, port changes, and HTTPS-to-HTTP downgrades before credentials are sent.
+public final class OSMSameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    public override init() {
+        super.init()
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let sourceURL = task.originalRequest?.url ?? task.currentRequest?.url,
+              let targetURL = request.url,
+              OSMURLNormalizer.isTrustedSameOriginRedirect(from: sourceURL, to: targetURL) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }
 

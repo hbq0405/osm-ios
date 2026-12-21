@@ -22,6 +22,24 @@ public enum OSMPlaybackAddressError: LocalizedError, Sendable, Equatable {
 
 /// Faithful Swift port of `etkn-tv`'s `PlaybackAddress.java` plus OSM web image/subtitle URL builders.
 public enum OSMPlaybackAddressResolver {
+    /// Constructs origin-isolated HTTP headers for initial media requests (video, ISO, and audio).
+    /// - Same-origin targets (verified OSM endpoint): receive full identity headers + `X-Emby-Token`.
+    /// - External targets (e.g. external Blu-ray ISO URLs or direct CDN links): receive ONLY the
+    ///   non-sensitive `User-Agent` (preserving 115 UA compatibility while preventing credential leakage).
+    public static func mediaRequestHeaders(
+        for targetURL: URL,
+        serverBaseURL: String,
+        identity: OSMClientIdentity,
+        token: String
+    ) -> [String: String] {
+        let normalizedServer = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        guard let serverURL = URL(string: normalizedServer),
+              OSMURLNormalizer.sameOrigin(targetURL, serverURL) else {
+            return identity.nonSensitiveHeaders
+        }
+        return identity.headers(token: token)
+    }
+
     public static func resolveStreamURL(
         source: OSMMediaSource,
         serverBaseURL: String,

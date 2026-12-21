@@ -18,7 +18,7 @@ public enum OSMKeychainError: LocalizedError, Sendable {
     }
 }
 
-/// iOS / macOS Keychain storage for OSM access tokens (passwords are never persisted).
+/// iOS / macOS Keychain storage for OSM access tokens and optional user-opted-in credentials.
 public final class OSMKeychainStorage: OSMSecretStorage {
     private let service: String
 
@@ -68,8 +68,14 @@ public final class OSMKeychainStorage: OSMSecretStorage {
     }
 }
 
-/// Persists multi-server / multi-account sessions (metadata in UserDefaults, tokens and optional
-/// user-opted-in remembered credentials in Keychain).
+/// Persists multi-server / multi-account sessions (metadata in UserDefaults, access tokens
+/// and optional opt-in passwords in Keychain).
+///
+/// Session persistence semantics:
+/// - `keepSignedIn == true`: persists access token in Keychain + account metadata + active account ID.
+///   Raw passwords are NOT saved by default unless `savePassword == true` is explicitly opted in.
+/// - `keepSignedIn == false` (ephemeral session): persists neither token nor password nor active ID;
+///   relaunching the app will never restore this session.
 public actor OSMSessionStore {
     private let defaultsKeyAccounts = "osm.ios.savedAccounts.v1"
     private let defaultsKeyServers = "osm.ios.savedServers.v1"
@@ -77,12 +83,22 @@ public actor OSMSessionStore {
     private let defaultsKeyDeviceId = "osm.ios.deviceId.v1"
     private let defaultsKeyLastServer = "osm.ios.lastServerEntry.v1"
     private let defaultsKeyRememberAccount = "osm.ios.rememberAccount.v1"
+    private let defaultsKeySavePassword = "osm.ios.savePassword.v1"
 
     private let defaults: UserDefaults
     private let secrets: OSMSecretStorage
 
     public init(defaults: UserDefaults = .standard, secrets: OSMSecretStorage = OSMKeychainStorage()) {
         self.defaults = defaults
+        self.secrets = secrets
+    }
+
+    public init(suiteName: String?, secrets: OSMSecretStorage = OSMKeychainStorage()) {
+        if let suiteName, let custom = UserDefaults(suiteName: suiteName) {
+            self.defaults = custom
+        } else {
+            self.defaults = .standard
+        }
         self.secrets = secrets
     }
 
@@ -122,6 +138,17 @@ public actor OSMSessionStore {
 
     public func setRememberAccountPreference(_ remember: Bool) {
         defaults.set(remember, forKey: defaultsKeyRememberAccount)
+    }
+
+    public func savePasswordPreference() -> Bool {
+        if defaults.object(forKey: defaultsKeySavePassword) == nil {
+            return false
+        }
+        return defaults.bool(forKey: defaultsKeySavePassword)
+    }
+
+    public func setSavePasswordPreference(_ save: Bool) {
+        defaults.set(save, forKey: defaultsKeySavePassword)
     }
 
     public func savedServers() -> [OSMSavedServer] {
@@ -201,44 +228,75 @@ public actor OSMSessionStore {
         account: OSMSavedAccount,
         token: String,
         password: String? = nil,
-        rememberAccount: Bool = true
+        keepSignedIn: Bool = true,
+        savePassword: Bool = false
     ) throws {
-        try secrets.save(secret: token, forKey: account.id)
-        setLastServerEntry(account.serverEntry)
-        setRememberAccountPreference(rememberAccount)
-        saveServer(OSMSavedServer(
-            serverEntry: account.serverEntry,
-            serverId: account.serverId,
-            serverName: account.serverName,
-            lastUsedAt: account.lastUsedAt
-        ))
+        setRememberAccountPreference(keepSignedIn)
+        setSavePasswordPreference(keepSignedIn && savePassword)
 
-        if rememberAccount {
-            if let password {
+        if keepSignedIn {
+            try secrets.save(secret: token, forKey: account.id)
+            if savePassword, let password, !password.isEmpty {
                 try secrets.save(secret: password, forKey: passwordKey(for: account.id))
+            } else {
+                secrets.delete(forKey: passwordKey(for: account.id))
             }
+            setLastServerEntry(account.serverEntry)
+            saveServer(OSMSavedServer(
+                serverEntry: account.serverEntry,
+                serverId: account.serverId,
+                serverName: account.serverName,
+                lastUsedAt: account.lastUsedAt
+            ))
             var list = savedAccounts().filter { $0.id != account.id }
             list.insert(account, at: 0)
             let data = try JSONEncoder().encode(list)
             defaults.set(data, forKey: defaultsKeyAccounts)
             defaults.set(account.id, forKey: defaultsKeyActive)
         } else {
+            // Ephemeral session: do not persist token, password, saved account, or active session ID.
+            secrets.delete(forKey: account.id)
             secrets.delete(forKey: passwordKey(for: account.id))
-            // Keep active session entry only while signed in; logout clears it completely.
-            var list = savedAccounts().filter { $0.id != account.id }
-            list.insert(account, at: 0)
-            let data = try JSONEncoder().encode(list)
-            defaults.set(data, forKey: defaultsKeyAccounts)
-            defaults.set(account.id, forKey: defaultsKeyActive)
+            let list = savedAccounts().filter { $0.id != account.id }
+            if let data = try? JSONEncoder().encode(list) {
+                defaults.set(data, forKey: defaultsKeyAccounts)
+            }
+            defaults.removeObject(forKey: defaultsKeyActive)
         }
+    }
+
+    /// Updates persisted metadata for an already-remembered account (no-op for ephemeral accounts).
+    public func updateAccountMetadataIfPersisted(_ account: OSMSavedAccount) {
+        let existing = savedAccounts()
+        guard existing.contains(where: { $0.id == account.id }) else { return }
+        var list = existing.filter { $0.id != account.id }
+        list.insert(account, at: 0)
+        if let data = try? JSONEncoder().encode(list) {
+            defaults.set(data, forKey: defaultsKeyAccounts)
+        }
+        saveServer(OSMSavedServer(
+            serverEntry: account.serverEntry,
+            serverId: account.serverId,
+            serverName: account.serverName,
+            lastUsedAt: account.lastUsedAt
+        ))
     }
 
     public func setActive(accountId: String) {
         defaults.set(accountId, forKey: defaultsKeyActive)
     }
 
+    /// Clears an expired or revoked access token (e.g. after 401) without deleting the account record
+    /// so the UI can guide the user to re-authenticate cleanly.
+    public func clearToken(for accountId: String) {
+        secrets.delete(forKey: accountId)
+        if defaults.string(forKey: defaultsKeyActive) == accountId {
+            defaults.removeObject(forKey: defaultsKeyActive)
+        }
+    }
+
     /// Signs out the current session while keeping the last server address and (if the user
-    /// chose "记住账号") preserving the remembered account for one-tap re-login on the login page.
+    /// explicitly opted into "记住密码") preserving the account for one-tap re-login on the login page.
     public func signOutCurrentSession(accountId: String) {
         secrets.delete(forKey: accountId)
         if defaults.string(forKey: defaultsKeyActive) == accountId {
