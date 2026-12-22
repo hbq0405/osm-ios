@@ -171,6 +171,9 @@ struct OSMFullScreenPlayerView: View {
                 unlockButton
             }
         }
+        // Exactly as large as the screen, however wide the controls are. Otherwise the wide layout would keep itself alive
+        // after turning back to portrait, with the close button off screen.
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .statusBarHidden(!showsControls)
         .persistentSystemOverlays(showsControls ? .automatic : .hidden)
         .onGeometryChange(for: Bool.self) { proxy in
