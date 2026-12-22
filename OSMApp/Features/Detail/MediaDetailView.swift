@@ -8,6 +8,8 @@ struct MediaDetailView: View {
     let initialItem: OSMMediaItem?
 
     @State private var item: OSMMediaItem?
+    @State private var hasLoaded = false
+    @State private var playbackTarget: OSMMediaItem?
     @State private var seasons: [OSMMediaItem] = []
     @State private var selectedSeasonId: String = ""
     @State private var episodes: [OSMMediaItem] = []
@@ -24,6 +26,7 @@ struct MediaDetailView: View {
     @State private var isPlayed = false
     @State private var confirmedPlayed = false
     @State private var playedMutationVersion: UInt64 = 0
+    @State private var userStateRequestID: UInt64 = 0
     @State private var actionErrorMessage: String?
     @State private var failedActionRetry: (() -> Void)?
 
@@ -31,12 +34,17 @@ struct MediaDetailView: View {
 
     private var playableTarget: OSMMediaItem? {
         guard let cur = activeItem else { return nil }
-        if cur.isPlayable { return cur }
-        // Series / Season -> resume first in-progress or first unplayed episode
+        if cur.isPlayable { return appState.displayed(cur) }
+        let episodes = episodes.map(appState.displayed)
+        // Series / Season -> the server's target. It is an already watched episode when nothing is in
+        // progress, and missing when the request failed: then use the episodes at hand instead.
+        let target = playbackTarget.map(appState.displayed).flatMap { $0.isPlayable ? $0 : nil }
+        if let target, target.userData?.played != true { return target }
         if let resume = episodes.first(where: { $0.isPlayable && $0.resumePositionSeconds > 10 && $0.userData?.played != true }) {
             return resume
         }
-        return episodes.first(where: { $0.isPlayable && $0.userData?.played != true }) ?? episodes.first(where: \.isPlayable)
+        return episodes.first(where: { $0.isPlayable && $0.userData?.played != true }) ?? target
+            ?? episodes.first(where: \.isPlayable)
     }
 
     var body: some View {
@@ -133,7 +141,7 @@ struct MediaDetailView: View {
                                 .padding(.horizontal, 18)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 13) {
-                                    ForEach(similar) { sim in
+                                    ForEach(similar.map(appState.displayed)) { sim in
                                         NavigationLink(value: sim) {
                                             OSMPosterCard(
                                                 item: sim,
@@ -143,6 +151,7 @@ struct MediaDetailView: View {
                                             .frame(width: 118)
                                         }
                                         .buttonStyle(.plain)
+                                        .osmItemMenu(sim)
                                     }
                                 }
                                 .padding(.horizontal, 18)
@@ -162,10 +171,19 @@ struct MediaDetailView: View {
             MediaDetailView(itemId: next.id, initialItem: next)
         }
         .task(id: itemId) {
-            await loadDetail()
+            // Runs again when coming back from a pushed page: keep the loaded data and selected season.
+            if !hasLoaded { await loadDetail() }
+            if similar.isEmpty { await loadSimilar() }
         }
-        .onDisappear {
-            episodesTask?.cancel()
+        .onChange(of: appState.userStateRevision) { _, _ in
+            Task { await refreshUserState() }
+        }
+        .onUserDataChange { change in
+            item = item?.applying(change)
+            playbackTarget = playbackTarget?.applying(change)
+            seasons = seasons.map { $0.applying(change) }
+            episodes = episodes.map { $0.applying(change) }
+            similar = similar.map { $0.applying(change) }
         }
     }
 
@@ -174,7 +192,7 @@ struct MediaDetailView: View {
             Color.clear
                 .frame(height: 360)
                 .overlay {
-                    AsyncImage(url: appState.imageURL(for: media, type: "Backdrop", maxWidth: 1280)
+                    OSMRemoteImage(url: appState.imageURL(for: media, type: "Backdrop", maxWidth: 1280)
                                 ?? appState.imageURL(for: media, type: "Primary", maxWidth: 900)) { phase in
                         if case .success(let image) = phase {
                             image.resizable().scaledToFill()
@@ -250,7 +268,7 @@ struct MediaDetailView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "play.fill")
-                        Text(hasResume ? "继续播放 · \(target.episodeCodeLabel ?? formatMinSec(target.resumePositionSeconds))" : "立即播放")
+                        Text(playButtonTitle(for: target, hasResume: hasResume))
                             .fontWeight(.bold)
                     }
                     .foregroundStyle(.black)
@@ -338,32 +356,37 @@ struct MediaDetailView: View {
     private var episodeSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             if seasons.count > 1 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(seasons) { season in
-                            let active = selectedSeasonId == season.id
-                            Button {
-                                guard selectedSeasonId != season.id else { return }
-                                selectedSeasonId = season.id
-                                triggerLoadEpisodes(seasonId: season.id, reset: true)
-                            } label: {
-                                Text(season.name)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(active ? .black : OSMTheme.textPrimary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(active ? appState.accentColor : Color.white.opacity(0.08), in: Capsule())
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(seasons) { season in
+                                let active = selectedSeasonId == season.id
+                                Button {
+                                    guard selectedSeasonId != season.id else { return }
+                                    selectedSeasonId = season.id
+                                    triggerLoadEpisodes(seasonId: season.id, reset: true)
+                                } label: {
+                                    Text(season.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(active ? .black : OSMTheme.textPrimary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(active ? appState.accentColor : Color.white.opacity(0.08), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
+                        .padding(.horizontal, 18)
                     }
-                    .padding(.horizontal, 18)
+                    .onChange(of: selectedSeasonId, initial: true) { _, seasonId in
+                        proxy.scrollTo(seasonId, anchor: .center)
+                    }
                 }
             }
 
             if !episodes.isEmpty {
                 VStack(spacing: 10) {
-                    ForEach(episodes) { ep in
+                    ForEach(episodes.map(appState.displayed)) { ep in
                         Button {
                             if ep.isPlayable {
                                 appState.play(item: ep)
@@ -422,6 +445,7 @@ struct MediaDetailView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!ep.isPlayable)
+                        .osmItemMenu(ep)
                         .onAppear {
                             if ep.id == episodes.last?.id,
                                episodes.count < episodesTotalCount,
@@ -511,24 +535,81 @@ struct MediaDetailView: View {
             self.selectedSourceId = detail.mediaSources?.first?.id ?? ""
 
             if detail.type == "Series" {
-                let loadedSeasons = (try? await api.fetchSeasons(seriesId: detail.id)) ?? []
+                async let seasonsRequest = api.fetchSeasons(seriesId: detail.id)
+                async let targetRequest = api.fetchPlaybackTarget(seriesId: detail.id)
+                let loadedTarget = (try? await targetRequest) ?? nil
+                let loadedSeasons = try await seasonsRequest
                 guard !Task.isCancelled, appState.sessionID == sessionID else { return }
                 self.seasons = loadedSeasons
-                if let first = loadedSeasons.first {
-                    self.selectedSeasonId = first.id
-                    await loadEpisodes(seasonId: first.id, seriesId: detail.id, reset: true)
+                self.playbackTarget = loadedTarget
+                if let seasonId = OSMSeriesPlayback.defaultSeasonId(target: loadedTarget, seasons: loadedSeasons) {
+                    self.selectedSeasonId = seasonId
+                    await loadEpisodes(seasonId: seasonId, seriesId: detail.id, reset: true)
                 }
             } else if detail.type == "Season", let sid = detail.seriesId {
                 self.selectedSeasonId = detail.id
+                async let targetRequest = api.fetchPlaybackTarget(seriesId: sid, seasonId: detail.id)
                 await loadEpisodes(seasonId: detail.id, seriesId: sid, reset: true)
+                let loadedTarget = (try? await targetRequest) ?? nil
+                guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+                self.playbackTarget = loadedTarget
             }
 
-            let sims = (try? await api.fetchSimilarItems(itemId: detail.id, limit: 12)) ?? []
-            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
-            self.similar = sims
+            // Leaving mid-load cancels the task: load again next time.
+            if !Task.isCancelled { hasLoaded = true }
         } catch {
             // Keep initialItem visible on transient failure
         }
+    }
+
+    private func loadSimilar() async {
+        guard hasLoaded, let api = appState.api else { return }
+        let sessionID = appState.sessionID
+        let sims = (try? await api.fetchSimilarItems(itemId: itemId, limit: 12)) ?? []
+        guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+        self.similar = sims
+    }
+
+    /// Re-reads progress, episodes and playback target after playback or a played / favorite change,
+    /// without clearing the page or changing the selected season.
+    private func refreshUserState() async {
+        guard hasLoaded, let api = appState.api else { return }
+        let sessionID = appState.sessionID
+        userStateRequestID &+= 1
+        let reqID = userStateRequestID
+        let favoriteVersion = favoriteMutationVersion
+        let playedVersion = playedMutationVersion
+
+        guard let detail = try? await api.fetchItemDetail(itemId: itemId) else { return }
+        guard userStateRequestID == reqID, appState.sessionID == sessionID else { return }
+        item = detail
+        // A toggle still in flight wins over what the server returned meanwhile.
+        if favoriteVersion == favoriteMutationVersion, isFavorite == confirmedFavorite {
+            isFavorite = detail.userData?.isFavorite == true
+            confirmedFavorite = isFavorite
+        }
+        if playedVersion == playedMutationVersion, isPlayed == confirmedPlayed {
+            isPlayed = detail.userData?.played == true
+            confirmedPlayed = isPlayed
+        }
+
+        let isSeason = detail.type == "Season"
+        guard isSeason || detail.type == "Series", let seriesId = isSeason ? detail.seriesId : detail.id else { return }
+        async let targetRequest = api.fetchPlaybackTarget(seriesId: seriesId, seasonId: isSeason ? detail.id : nil)
+        async let seasonsRequest = isSeason ? [] : api.fetchSeasons(seriesId: seriesId)
+        let loadedTarget = try? await targetRequest
+        let loadedSeasons = try? await seasonsRequest
+        guard userStateRequestID == reqID, appState.sessionID == sessionID else { return }
+        if let loadedTarget { playbackTarget = loadedTarget }
+        if let loadedSeasons, !loadedSeasons.isEmpty { seasons = loadedSeasons }
+
+        let seasonId = selectedSeasonId
+        guard !seasonId.isEmpty, !episodes.isEmpty,
+              let page = try? await api.fetchEpisodes(seriesId: seriesId, seasonId: seasonId, limit: max(100, episodes.count)),
+              userStateRequestID == reqID, appState.sessionID == sessionID,
+              selectedSeasonId == seasonId, !episodes.isEmpty else { return }
+        episodes = page.items
+        episodesTotalCount = max(page.totalRecordCount, episodes.count)
     }
 
     private func triggerLoadEpisodes(seasonId: String, seriesId: String? = nil, reset: Bool) {
@@ -595,6 +676,7 @@ struct MediaDetailView: View {
             try await api.setFavorite(itemId: itemId, isFavorite: targetState)
             guard favoriteMutationVersion == version, appState.sessionID == sessionID else { return }
             confirmedFavorite = targetState
+            appState.recordUserDataChange(.init(itemId: itemId, action: .favorite(targetState)))
         } catch {
             guard favoriteMutationVersion == version, appState.sessionID == sessionID else { return }
             isFavorite = confirmedFavorite
@@ -620,6 +702,7 @@ struct MediaDetailView: View {
             try await api.setPlayed(itemId: itemId, played: targetState)
             guard playedMutationVersion == version, appState.sessionID == sessionID else { return }
             confirmedPlayed = targetState
+            appState.recordUserDataChange(.init(itemId: itemId, action: .played(targetState)))
         } catch {
             guard playedMutationVersion == version, appState.sessionID == sessionID else { return }
             isPlayed = confirmedPlayed
@@ -628,6 +711,13 @@ struct MediaDetailView: View {
                 Task { await togglePlayed(desiredState: targetState) }
             }
         }
+    }
+
+    private func playButtonTitle(for target: OSMMediaItem, hasResume: Bool) -> String {
+        if hasResume {
+            return "继续播放 · \(target.episodeCodeLabel ?? formatMinSec(target.resumePositionSeconds))"
+        }
+        return target.episodeCodeLabel.map { "播放 · \($0)" } ?? "立即播放"
     }
 
     private func formatMinSec(_ seconds: TimeInterval) -> String {

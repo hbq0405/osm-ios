@@ -10,6 +10,7 @@ struct GlobalSearchSheet: View {
     @State private var results: [OSMMediaItem] = []
     @State private var history: [String] = []
     @State private var isSearching = false
+    @State private var errorMessage: String?
     @State private var searchTask: Task<Void, Never>?
     @State private var searchRequestID: UInt64 = 0
 
@@ -41,7 +42,6 @@ struct GlobalSearchSheet: View {
                                     }
                                     FlowChipStack(items: history) { term in
                                         query = term
-                                        triggerSearch(term)
                                     }
                                 }
                                 .padding(.horizontal, 18)
@@ -56,6 +56,16 @@ struct GlobalSearchSheet: View {
                         } else if isSearching && results.isEmpty {
                             ProgressView().tint(appState.accentColor)
                                 .frame(maxWidth: .infinity, minHeight: 200)
+                        } else if let errorMessage {
+                            ContentUnavailableView {
+                                Label("搜索失败", systemImage: "wifi.exclamationmark")
+                            } description: {
+                                Text(errorMessage)
+                            } actions: {
+                                Button("重试") { search(query, delay: .zero) }
+                                    .buttonStyle(.bordered)
+                            }
+                            .padding(.top, 48)
                         } else if results.isEmpty {
                             ContentUnavailableView(
                                 "未找到匹配媒体",
@@ -65,9 +75,10 @@ struct GlobalSearchSheet: View {
                             .padding(.top, 48)
                         } else {
                             LazyVGrid(columns: columns, spacing: 16) {
-                                ForEach(results) { item in
+                                ForEach(results.map(appState.displayed)) { item in
                                     if item.type == "Audio" {
                                         Button {
+                                            recordHistory()
                                             appState.play(item: item)
                                             dismiss()
                                         } label: {
@@ -78,6 +89,7 @@ struct GlobalSearchSheet: View {
                                             )
                                         }
                                         .buttonStyle(.plain)
+                                        .osmItemMenu(item)
                                     } else {
                                         NavigationLink(value: item) {
                                             OSMPosterCard(
@@ -87,6 +99,7 @@ struct GlobalSearchSheet: View {
                                             )
                                         }
                                         .buttonStyle(.plain)
+                                        .osmItemMenu(item)
                                     }
                                 }
                             }
@@ -100,7 +113,11 @@ struct GlobalSearchSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索电影、剧集、人物或音乐")
             .onChange(of: query) { _, newValue in
-                scheduleSearch(newValue)
+                search(newValue, delay: .milliseconds(260))
+            }
+            .onSubmit(of: .search) { recordHistory() }
+            .onUserDataChange { change in
+                results = results.map { $0.applying(change) }
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -109,66 +126,71 @@ struct GlobalSearchSheet: View {
             }
             .navigationDestination(for: OSMMediaItem.self) { item in
                 MediaDetailView(itemId: item.id, initialItem: item)
+                    .onAppear { recordHistory() }
             }
             .task {
                 history = await appState.preferencesStore.searchHistory(scope: appState.preferenceScope)
             }
-            .onDisappear {
-                searchTask?.cancel()
-            }
+        }
+        .osmActionNotice()
+        .osmPlayerCover(inSearch: true)
+        .onChange(of: appState.activePlayback?.id) { _, launchID in
+            if launchID != nil { recordHistory() }
+        }
+        .onDisappear {
+            searchTask?.cancel()
         }
     }
 
-    private func scheduleSearch(_ text: String) {
+    private func search(_ text: String, delay: Duration) {
         searchTask?.cancel()
         searchRequestID &+= 1
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        errorMessage = nil
+        let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else {
             results = []
             isSearching = false
             return
         }
-        searchTask = Task {
-            try? await Task.sleep(for: .milliseconds(260))
-            if !Task.isCancelled {
-                await performSearch(trimmed)
-            }
-        }
-    }
-
-    private func triggerSearch(_ term: String) {
-        searchTask?.cancel()
-        searchTask = Task { await performSearch(term) }
-    }
-
-    private func performSearch(_ term: String) async {
-        guard let api = appState.api else { return }
-        searchRequestID &+= 1
-        let reqID = searchRequestID
-        let sessionID = appState.sessionID
-        let scope = appState.preferenceScope
-
+        // Covers the debounce delay too, so "no results" never flashes before the request is sent.
         isSearching = true
-        defer {
-            if searchRequestID == reqID {
-                isSearching = false
-            }
+        let reqID = searchRequestID
+        searchTask = Task {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await performSearch(term, reqID: reqID)
         }
+    }
 
-        await appState.preferencesStore.recordSearch(term, scope: scope)
-        let updatedHistory = await appState.preferencesStore.searchHistory(scope: scope)
-        guard searchRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
-        history = updatedHistory
-
-        if let page = try? await api.fetchLibraryItems(
-            sortBy: "SortName",
-            sortOrder: "Ascending",
-            searchTerm: term,
-            startIndex: 0,
-            limit: 40
-        ) {
+    private func performSearch(_ term: String, reqID: UInt64) async {
+        guard let api = appState.api else { return }
+        let sessionID = appState.sessionID
+        do {
+            let page = try await api.fetchLibraryItems(
+                sortBy: "SortName",
+                sortOrder: "Ascending",
+                searchTerm: term,
+                startIndex: 0,
+                limit: 40
+            )
             guard searchRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
             results = page.items
+        } catch {
+            guard searchRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
+            results = []
+            errorMessage = error.localizedDescription
+        }
+        isSearching = false
+    }
+
+    /// Only complete terms are remembered: when submitted from the keyboard or when a result is opened.
+    private func recordHistory() {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return }
+        let scope = appState.preferenceScope
+        Task {
+            await appState.preferencesStore.recordSearch(term, scope: scope)
+            history = await appState.preferencesStore.searchHistory(scope: scope)
         }
     }
 }

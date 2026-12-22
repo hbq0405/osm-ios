@@ -672,6 +672,10 @@ struct OSMFullScreenPlayerView: View {
 
     private func openPlayback() async {
         guard let api = appState.api else { return }
+        let sessionID = appState.sessionID
+        session.onStopReported = { [appState] in
+            if appState.sessionID == sessionID { appState.userStateDidChange() }
+        }
         await session.open(
             item: launch.item,
             api: api,

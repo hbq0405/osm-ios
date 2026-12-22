@@ -76,7 +76,15 @@ public final class OSMAppState {
     public let preferencesStore: OSMPlaybackPreferencesStore
 
     public private(set) var isBootstrapping = true
-    public private(set) var activeSession: OSMActiveSession?
+    public private(set) var activeSession: OSMActiveSession? {
+        didSet {
+            guard activeSession?.id != oldValue?.id else { return }
+            OSMImagePipeline.scope = preferenceScope
+            pendingUserDataChanges = []
+            userDataChanges = []
+            actionNotice = nil
+        }
+    }
     public private(set) var savedAccounts: [OSMSavedAccount] = []
     public private(set) var savedServers: [OSMSavedServer] = []
 
@@ -107,6 +115,14 @@ public final class OSMAppState {
     public var addAccountSheetPresented = false
     public let musicPlayer = OSMMusicPlayerManager()
     public var homeRefreshRevision: Int = 0
+    /// Bumped once the server has committed a played / favorite / progress change.
+    public private(set) var userStateRevision: Int = 0
+    /// Changes confirmed by the server, in order, for screens to merge into their loaded items.
+    public private(set) var userDataChanges: [OSMUserDataChange] = []
+    /// Changes still in flight. Only overlaid while rendering, so a failure rolls back exactly.
+    private var pendingUserDataChanges: [OSMUserDataChange] = []
+    private var userDataTask: Task<Void, Never>?
+    public var actionNotice: String?
     public var authErrorMessage: String?
     public var lastServerEntry: String = ""
     public var rememberAccountDefault: Bool = true
@@ -384,6 +400,97 @@ public final class OSMAppState {
             preferredSourceId: sourceId,
             startFromBeginning: startFromBeginning
         )
+    }
+
+    // MARK: - User State
+
+    public func displayed(_ item: OSMMediaItem) -> OSMMediaItem {
+        pendingUserDataChanges.reduce(item) { $0.applying($1) }
+    }
+
+    /// Items for the Continue Watching shelf, hiding those being removed or marked as played.
+    public func displayedResumeItems(_ items: [OSMMediaItem]) -> [OSMMediaItem] {
+        items.filter { item in
+            displayed(item).userData?.played != true
+                && !pendingUserDataChanges.contains(.init(itemId: item.id, action: .hiddenFromResume))
+        }
+    }
+
+    /// Shows the change immediately, then commits it to the server; on failure it is rolled back with a notice.
+    public func updateUserData(of item: OSMMediaItem, _ action: OSMUserDataChange.Action) {
+        guard let api, let sessionID else { return }
+        let change = OSMUserDataChange(itemId: item.id, action: action)
+        pendingUserDataChanges.append(change)
+        let previous = userDataTask
+        userDataTask = Task {
+            await previous?.value
+            guard self.sessionID == sessionID else { return }
+            var failure: Error?
+            do {
+                switch action {
+                case .played(let played): try await api.setPlayed(itemId: item.id, played: played)
+                case .favorite(let isFavorite): try await api.setFavorite(itemId: item.id, isFavorite: isFavorite)
+                case .hiddenFromResume: try await api.hideFromResume(itemId: item.id)
+                }
+            } catch {
+                failure = error
+            }
+            guard self.sessionID == sessionID else { return }
+            if let index = pendingUserDataChanges.firstIndex(of: change) {
+                pendingUserDataChanges.remove(at: index)
+            }
+            if let failure {
+                actionNotice = "「\(item.name)」操作失败，已恢复原状态：\(failure.localizedDescription)"
+            } else {
+                recordUserDataChange(change)
+            }
+        }
+    }
+
+    public func recordUserDataChange(_ change: OSMUserDataChange) {
+        userDataChanges.append(change)
+        userStateDidChange()
+    }
+
+    public func userStateDidChange() {
+        userStateRevision += 1
+        homeRefreshRevision += 1
+    }
+
+    /// "Play" from a poster: a series or season first asks the server which episode is next.
+    public func playNext(of item: OSMMediaItem) {
+        guard item.type == "Series" || item.type == "Season" else {
+            play(item: item)
+            return
+        }
+        guard let api, let sessionID else { return }
+        let season = item.type == "Season" ? item.id : nil
+        let seriesId = item.type == "Season" ? (item.seriesId ?? item.id) : item.id
+        Task {
+            do {
+                var target = (try? await api.fetchPlaybackTarget(seriesId: seriesId, seasonId: season)) ?? nil
+                // Same fallback as the detail page: an already watched or missing target means "first unwatched episode".
+                if target == nil || target?.userData?.played == true {
+                    var seasonId = season
+                    if seasonId == nil {
+                        seasonId = OSMSeriesPlayback.defaultSeasonId(target: nil, seasons: try await api.fetchSeasons(seriesId: seriesId))
+                    }
+                    if let seasonId {
+                        let episodes = try await api.fetchEpisodes(seriesId: seriesId, seasonId: seasonId).items.filter(\.isPlayable)
+                        target = episodes.first { $0.userData?.played != true } ?? target ?? episodes.first
+                    }
+                }
+                guard self.sessionID == sessionID else { return }
+                if let target, target.isPlayable {
+                    play(item: target)
+                } else {
+                    actionNotice = "「\(item.name)」暂无可播放的剧集"
+                }
+            } catch {
+                guard self.sessionID == sessionID else { return }
+                actionNotice = "无法获取「\(item.name)」的播放目标：\(error.localizedDescription)"
+            }
+        }
     }
 
     public func playMusic(track: OSMMediaItem, in tracks: [OSMMediaItem], mode: OSMMusicPlayMode? = nil) {

@@ -11,6 +11,8 @@ struct HomeView: View {
     @State private var latestByLibrary: [(library: OSMMediaItem, items: [OSMMediaItem])] = []
     @State private var heroIndex = 0
     @State private var isLoading = true
+    @State private var hasLoaded = false
+    @State private var loadRequestID: UInt64 = 0
     @State private var errorMessage: String?
 
     var body: some View {
@@ -35,6 +37,7 @@ struct HomeView: View {
                 }
 
                 // Continue Watching Shelf
+                let resumeItems = appState.displayedResumeItems(resumeItems)
                 if !resumeItems.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         sectionHeader(title: "继续观看", subtitle: "\(resumeItems.count) 项未播完")
@@ -53,16 +56,7 @@ struct HomeView: View {
                                         .frame(width: 248)
                                     }
                                     .buttonStyle(.plain)
-                                    .contextMenu {
-                                        NavigationLink(value: item) {
-                                            Label("查看详情", systemImage: "info.circle")
-                                        }
-                                        Button {
-                                            appState.play(item: item, startFromBeginning: true)
-                                        } label: {
-                                            Label("从头播放", systemImage: "arrow.counterclockwise")
-                                        }
-                                    }
+                                    .osmItemMenu(item, inResume: true)
                                 }
                             }
                             .padding(.horizontal, 18)
@@ -109,7 +103,7 @@ struct HomeView: View {
                         }
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(spacing: 13) {
-                                ForEach(section.items) { item in
+                                ForEach(section.items.map(appState.displayed)) { item in
                                     NavigationLink(value: item) {
                                         OSMPosterCard(
                                             item: item,
@@ -119,6 +113,7 @@ struct HomeView: View {
                                         .frame(width: 124)
                                     }
                                     .buttonStyle(.plain)
+                                    .osmItemMenu(item)
                                 }
                             }
                             .padding(.horizontal, 18)
@@ -172,7 +167,14 @@ struct HomeView: View {
             LibraryDestinationView(library: target.library)
         }
         .task {
-            await loadHomeData()
+            if !hasLoaded { await loadHomeData() }
+        }
+        .onUserDataChange { change in
+            if change.action == .hiddenFromResume {
+                resumeItems.removeAll { $0.id == change.itemId }
+            }
+            resumeItems = resumeItems.map { $0.applying(change) }
+            latestByLibrary = latestByLibrary.map { ($0.library, $0.items.map { $0.applying(change) }) }
         }
         .onChange(of: appState.homeRefreshRevision) { _, _ in
             Task { await loadHomeData() }
@@ -186,7 +188,7 @@ struct HomeView: View {
                     Color.clear
                         .frame(height: 460)
                         .overlay {
-                            AsyncImage(url: appState.imageURL(for: item, type: "Backdrop", maxWidth: 1280)
+                            OSMRemoteImage(url: appState.imageURL(for: item, type: "Backdrop", maxWidth: 1280)
                                         ?? appState.imageURL(for: item, type: "Primary", maxWidth: 900)) { phase in
                                 if case .success(let image) = phase {
                                     image
@@ -293,9 +295,13 @@ struct HomeView: View {
     private func loadHomeData() async {
         guard let api = appState.api else { return }
         let sessionID = appState.sessionID
+        loadRequestID &+= 1
+        let reqID = loadRequestID
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if loadRequestID == reqID { isLoading = false }
+        }
 
         do {
             async let recTask = api.fetchPersonalRecommendations(limit: 6)
@@ -303,24 +309,25 @@ struct HomeView: View {
             async let viewsTask = api.fetchLibraryViews()
 
             let (recs, resumes, views) = try await (recTask, resumeTask, viewsTask)
-            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+            guard !Task.isCancelled, loadRequestID == reqID, appState.sessionID == sessionID else { return }
             self.heroItems = recs.isEmpty ? Array(resumes.prefix(5)) : recs
             self.resumeItems = resumes
             self.libraries = views
+            hasLoaded = true
 
             var sections: [(library: OSMMediaItem, items: [OSMMediaItem])] = []
             for lib in views.prefix(6) where !["music", "boxsets", "photos"].contains(lib.collectionType?.lowercased() ?? "") {
-                guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+                guard !Task.isCancelled, loadRequestID == reqID, appState.sessionID == sessionID else { return }
                 if let latest = try? await api.fetchLatestItems(parentId: lib.id, limit: 14), !latest.isEmpty {
                     sections.append((lib, latest))
                 }
             }
-            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+            guard !Task.isCancelled, loadRequestID == reqID, appState.sessionID == sessionID else { return }
             self.latestByLibrary = sections
         } catch is CancellationError {
             return
         } catch {
-            guard appState.sessionID == sessionID else { return }
+            guard loadRequestID == reqID, appState.sessionID == sessionID else { return }
             errorMessage = error.localizedDescription
         }
     }

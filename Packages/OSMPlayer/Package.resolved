@@ -1,5 +1,5 @@
 {
-  "originHash" : "cad9b4da755f34ba5be716ed0078d4edfd67990a0a97dbf77ae09541c7328a62",
+  "originHash" : "209c0462983a8b428dddf4a8114bbc7bc25f654097aa43fcbc108dd18491ec73",
   "pins" : [
     {
       "identity" : "aetherengine",
@@ -26,6 +26,15 @@
       "state" : {
         "revision" : "caff700968700467c089a3f38c8b4180620518b5",
         "version" : "2.2.0"
+      }
+    },
+    {
+      "identity" : "nuke",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/kean/Nuke.git",
+      "state" : {
+        "revision" : "63a8fcbd6621340a2410bc3e9575ac97058615f4",
+        "version" : "13.0.6"
       }
     },
     {

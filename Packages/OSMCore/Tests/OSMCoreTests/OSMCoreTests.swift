@@ -684,6 +684,178 @@ struct OSMCoreTests {
         #expect(await store.skipMode(scope: scopeA) == .autoSkip)
         #expect(await store.skipMode(scope: scopeB) == .disabled)
     }
+
+    // MARK: - 10. Browsing Continuity: Playback Target, User State & Image Cache Isolation
+
+    @Test("Image cache keys drop token, host and port but stay isolated per server and user")
+    func imageCacheKeyIsolation() throws {
+        let alice = OSMPreferenceScope(serverId: "srv-1", serverEntry: "https://a.example", userId: "alice")
+        let bob = OSMPreferenceScope(serverId: "srv-1", serverEntry: "https://a.example", userId: "bob")
+        let otherServer = OSMPreferenceScope(serverId: "srv-2", serverEntry: "https://a.example", userId: "alice")
+        let item = try decodeItem(#"{"Id":"item-1","Name":"A","Type":"Movie","ImageTags":{"Primary":"t1"}}"#)
+
+        func posterKey(_ base: String, _ token: String, _ scope: OSMPreferenceScope, maxWidth: Int = 360) throws -> String {
+            let url = try #require(OSMPlaybackAddressResolver.imageURL(serverBaseURL: base, token: token, item: item, maxWidth: maxWidth))
+            return try #require(OSMImageCacheKey.make(url: url, scope: scope))
+        }
+        let key = try posterKey("https://media.example.com", "secret-token", alice)
+        #expect(!key.contains("secret-token"))
+        #expect(!key.contains("media.example.com"))
+        // Token renewal and Cloudflare dynamic ports must keep hitting the same entry.
+        #expect(try posterKey("https://direct.media.example.com:23456", "new-token", alice) == key)
+        #expect(try posterKey("https://media.example.com", "secret-token", bob) != key)
+        #expect(try posterKey("https://media.example.com", "secret-token", otherServer) != key)
+        #expect(try posterKey("https://media.example.com", "secret-token", alice, maxWidth: 640) != key)
+
+        // Photos authenticate with `api_key` instead of `X-Emby-Token`.
+        let photo = try #require(OSMPlaybackAddressResolver.photoImageURL(
+            serverBaseURL: "https://media.example.com", token: "secret-token", userId: "alice", photoId: 7, size: .small
+        ))
+        let photoKey = try #require(OSMImageCacheKey.make(url: photo, scope: alice))
+        #expect(!photoKey.contains("secret-token"))
+        #expect(OSMImageCacheKey.make(url: photo, scope: bob) != photoKey)
+
+        // Without an account scope the image must not be cached at all.
+        #expect(OSMImageCacheKey.make(url: photo, scope: .global) == nil)
+    }
+
+    @Test("Default season follows the playback target and skips an already watched fallback")
+    func defaultSeasonSelection() throws {
+        func season(_ number: Int, played: Bool) throws -> OSMMediaItem {
+            try decodeItem(#"{"Id":"season-\#(number)","Name":"S","Type":"Season","IndexNumber":\#(number),"UserData":{"Played":\#(played)}}"#)
+        }
+        let seasons = [try season(0, played: false), try season(1, played: true), try season(2, played: false), try season(3, played: false)]
+        let inProgress = try decodeItem(#"{"Id":"item-31","Type":"Episode","SeasonId":"season-3","UserData":{"PlaybackPositionTicks":900}}"#)
+        let watched = try decodeItem(#"{"Id":"item-11","Type":"Episode","SeasonId":"season-1","UserData":{"Played":true}}"#)
+
+        #expect(OSMSeriesPlayback.defaultSeasonId(target: inProgress, seasons: seasons) == "season-3")
+        #expect(OSMSeriesPlayback.defaultSeasonId(target: watched, seasons: seasons) == "season-2")
+        #expect(OSMSeriesPlayback.defaultSeasonId(target: nil, seasons: seasons) == "season-2")
+        #expect(OSMSeriesPlayback.defaultSeasonId(target: watched, seasons: [seasons[1]]) == "season-1")
+        #expect(OSMSeriesPlayback.defaultSeasonId(target: nil, seasons: []) == nil)
+    }
+
+    @Test("Applies played, favorite and resume removal locally, cascading played state to children")
+    func userDataChanges() throws {
+        let series = try decodeItem(#"{"Id":"item-1","Type":"Series","RecursiveItemCount":12,"UserData":{"UnplayedItemCount":3,"IsFavorite":true}}"#)
+        let episode = try decodeItem(#"{"Id":"item-9","Type":"Episode","SeriesId":"item-1","SeasonId":"item-2","UserData":{"PlaybackPositionTicks":500,"PlayedPercentage":40}}"#)
+
+        let playedSeries = OSMUserDataChange(itemId: "item-1", action: .played(true))
+        #expect(series.applying(playedSeries).userData?.unplayedItemCount == 0)
+        #expect(series.applying(playedSeries).userData?.isFavorite == true)
+        #expect(episode.applying(playedSeries).userData?.played == true)
+        #expect(episode.applying(playedSeries).playbackProgressFraction == 0)
+        #expect(series.applying(.init(itemId: "item-1", action: .played(false))).userData?.unplayedItemCount == 12)
+
+        let favorite = episode.applying(.init(itemId: "item-9", action: .favorite(true)))
+        #expect(favorite.userData?.isFavorite == true)
+        #expect(favorite.userData?.playbackPositionTicks == 500)
+        #expect(episode.applying(.init(itemId: "item-1", action: .favorite(true))) == episode)
+        #expect(episode.applying(.init(itemId: "item-9", action: .hiddenFromResume)).resumePositionSeconds == 0)
+
+        #expect(series.supportsPlayedState && series.supportsFavorite)
+        #expect(try decodeItem(#"{"Id":"virtual-entry-3","Type":"Series"}"#).supportsFavorite == false)
+        let song = try decodeItem(#"{"Id":"item-5","Type":"Audio"}"#)
+        #expect(!song.supportsPlayedState && song.supportsFavorite)
+    }
+
+    @Test("Silent list refresh keeps positions, updates known items and drops removed ones")
+    func silentListRefresh() {
+        struct Row: Identifiable, Equatable { let id: Int; var tag = "old" }
+        func fresh(_ ids: [Int]) -> [Row] { ids.map { Row(id: $0, tag: "new") } }
+        let loaded = [1, 2, 3, 4].map { Row(id: $0) }
+
+        // Two new items on top push 3 and 4 out of the re-fetched range: positions must not move.
+        #expect(loaded.refreshed(with: fresh([8, 9, 1, 2]), reachedEnd: false).map(\.id) == [1, 2, 3, 4])
+        #expect(loaded.refreshed(with: fresh([8, 9, 1, 2]), reachedEnd: false).map(\.tag) == ["new", "new", "old", "old"])
+        // 2 no longer matches the filter and 5 moved up into the range.
+        #expect(loaded.refreshed(with: fresh([1, 3, 4, 5]), reachedEnd: false).map(\.id) == [1, 3, 4])
+        // The last item is gone and the re-fetch reached the end of the list.
+        #expect(loaded.refreshed(with: fresh([1, 2, 3]), reachedEnd: true).map(\.id) == [1, 2, 3])
+        #expect(loaded.refreshed(with: [], reachedEnd: true).isEmpty)
+    }
+
+    private func decodeItem(_ json: String) throws -> OSMMediaItem {
+        try JSONDecoder().decode(OSMMediaItem.self, from: Data(json.utf8))
+    }
+}
+
+/// Serialized with nothing else touching `MockAPIURLProtocol`, so its shared handler stays deterministic.
+@Suite("OSMAPIClient Browsing Endpoints", .serialized)
+struct OSMAPIClientBrowsingTests {
+    private func makeClient() -> OSMAPIClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockAPIURLProtocol.self]
+        return OSMAPIClient(
+            serverEntry: "http://127.0.0.1:8096",
+            identity: OSMClientIdentity(deviceId: "d", deviceName: "iPhone"),
+            accessToken: "tok",
+            userId: "u-1",
+            session: URLSession(configuration: config),
+            routeResolver: OSMServerRouteResolver { entry in
+                OSMProbedInstance(address: entry, serverId: "srv-1", serverName: "OSM")
+            }
+        )
+    }
+
+    @Test("PlaybackTarget sends season scope and decodes the single target or an empty result")
+    func playbackTarget() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"Items":[{"Id":"item-45","Type":"Episode","SeasonId":"item-4"}]}"#)
+        let target = try await client.fetchPlaybackTarget(seriesId: "item-1", seasonId: "item-4")
+        #expect(target?.id == "item-45")
+        let request = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(request.httpMethod == "GET")
+        #expect(request.url?.path == "/api/tv/Shows/item-1/PlaybackTarget")
+        #expect(request.url?.query?.contains("SeasonId=item-4") == true)
+
+        MockAPIURLProtocol.respond(200, #"{"Items":[]}"#)
+        #expect(try await client.fetchPlaybackTarget(seriesId: "item-1") == nil)
+        #expect(MockAPIURLProtocol.lastRequest?.url?.query?.contains("SeasonId=") == false)
+
+        MockAPIURLProtocol.respond(503, #"{"detail":"x"}"#)
+        await #expect(throws: OSMAPIError.self) { _ = try await client.fetchPlaybackTarget(seriesId: "item-1") }
+    }
+
+    @Test("HideFromResume posts to the user-scoped endpoint and accepts 204")
+    func hideFromResume() async throws {
+        MockAPIURLProtocol.respond(204, "")
+        try await makeClient().hideFromResume(itemId: "item-9")
+        let request = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/api/tv/Users/u-1/Items/item-9/HideFromResume")
+    }
+}
+
+private final class MockAPIURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var reply: (Int, String) = (200, "")
+    nonisolated(unsafe) private static var recorded: URLRequest?
+
+    static func respond(_ status: Int, _ body: String) {
+        lock.withLock { reply = (status, body) }
+    }
+
+    static var lastRequest: URLRequest? {
+        lock.withLock { recorded }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let (status, body) = Self.lock.withLock {
+            Self.recorded = request
+            return Self.reply
+        }
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class InMemorySecretStorage: OSMSecretStorage, @unchecked Sendable {

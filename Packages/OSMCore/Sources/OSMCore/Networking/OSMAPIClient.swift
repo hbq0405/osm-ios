@@ -589,6 +589,22 @@ public actor OSMAPIClient {
         return try await request(method: "GET", path: "/api/tv/Shows/\(encoded)/Episodes", query: query)
     }
 
+    /// The episode the server recommends playing next for a series (in-progress first, otherwise the
+    /// first playable one), optionally restricted to one season. `nil` when nothing is playable.
+    public func fetchPlaybackTarget(seriesId: String, seasonId: String? = nil) async throws -> OSMMediaItem? {
+        let encoded = seriesId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? seriesId
+        var query = [URLQueryItem(name: "Fields", value: "Id,SeasonId")]
+        if let seasonId, !seasonId.isEmpty {
+            query.append(URLQueryItem(name: "SeasonId", value: seasonId))
+        }
+        let page: OSMItemsPage<OSMMediaItem> = try await request(
+            method: "GET",
+            path: "/api/tv/Shows/\(encoded)/PlaybackTarget",
+            query: query
+        )
+        return page.items.first
+    }
+
     public func fetchSimilarItems(itemId: String, limit: Int = 12) async throws -> [OSMMediaItem] {
         let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
         let page: OSMItemsPage<OSMMediaItem> = try await request(
@@ -612,6 +628,14 @@ public actor OSMAPIClient {
         try await requestNoContent(
             method: played ? "POST" : "DELETE",
             path: "\(encodedUserPath)/PlayedItems/\(encoded)"
+        )
+    }
+
+    public func hideFromResume(itemId: String) async throws {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        try await requestNoContent(
+            method: "POST",
+            path: "\(encodedUserPath)/Items/\(encoded)/HideFromResume"
         )
     }
 

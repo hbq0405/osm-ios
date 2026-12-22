@@ -21,6 +21,11 @@ This project integrates the following third-party Swift Package Manager dependen
    - Copyright: Copyright (c) 2024 Kishikawa Katsumi
    - License: **MIT License**
 
+5. **Nuke** (`13.0.6`, revision `63a8fcbd6621340a2410bc3e9575ac97058615f4`)
+   - Source: `https://github.com/kean/Nuke`
+   - Copyright: Copyright (c) 2015-2026 Alexander Grebenyuk
+   - License: **MIT License**
+
 ---
 
 ### Distribution & Corresponding Source Note

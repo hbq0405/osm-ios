@@ -63,7 +63,7 @@ public struct OSMArtworkImage: View {
         Color.clear
             .aspectRatio(aspectRatio, contentMode: .fit)
             .overlay {
-                AsyncImage(url: url, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
+                OSMRemoteImage(url: url, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
                     switch phase {
                     case .success(let image):
                         image
@@ -237,7 +237,7 @@ public struct OSMLibraryCard: View {
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .overlay {
                 if let imageURL {
-                    AsyncImage(url: imageURL, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
+                    OSMRemoteImage(url: imageURL, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
                         switch phase {
                         case .success(let image):
                             Color.clear

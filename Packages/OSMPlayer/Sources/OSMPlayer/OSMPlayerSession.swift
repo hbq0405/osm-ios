@@ -55,6 +55,8 @@ public final class OSMPlayerSession {
     public var skipMode: OSMSkipMode = .showButton
     public var subtitleScale: Double = 1.0
     public var subtitleOffsetSeconds: TimeInterval = 0
+    /// Called after a `Stopped` report has been delivered, i.e. once the server knows the final position.
+    public var onStopReported: (@MainActor () -> Void)?
 
     public let aetherBackend: AetherPlayerBackend?
 
@@ -394,8 +396,10 @@ public final class OSMPlayerSession {
     /// in the background so UI dismissal or reopening another stream is never blocked by network latency.
     public func stopAndReportNonBlocking() {
         guard let pending = consumeActiveSessionAndStop() else { return }
+        let onStopReported = onStopReported
         Task {
             await pending.api.reportPlaybackStopped(pending.payload)
+            onStopReported?()
         }
     }
 

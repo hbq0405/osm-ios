@@ -42,6 +42,7 @@ struct LibraryGroupView: View {
     @State private var children: [OSMMediaItem] = []
     @State private var photoCounts: [String: Int] = [:]
     @State private var isLoading = true
+    @State private var hasLoaded = false
 
     private let gridColumns = [GridItem(.adaptive(minimum: 155, maximum: 260), spacing: 14)]
 
@@ -78,7 +79,9 @@ struct LibraryGroupView: View {
         }
         .navigationTitle(group.name)
         .refreshable { await load() }
-        .task { await load() }
+        .task {
+            if !hasLoaded { await load() }
+        }
         .onChange(of: appState.homeRefreshRevision) { _, _ in
             Task { await load() }
         }
@@ -96,6 +99,7 @@ struct LibraryGroupView: View {
             recursive: false
         ) {
             children = page.items
+            hasLoaded = true
             await loadPhotoLibraryCounts(for: page.items, api: api)
         }
     }
@@ -117,6 +121,7 @@ struct LibraryOverviewView: View {
     @State private var photoCounts: [String: Int] = [:]
     @State private var favorites: [OSMMediaItem] = []
     @State private var isLoading = true
+    @State private var hasLoaded = false
 
     private let gridColumns = [GridItem(.adaptive(minimum: 155, maximum: 260), spacing: 14)]
 
@@ -154,7 +159,7 @@ struct LibraryOverviewView: View {
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(spacing: 13) {
-                                ForEach(favorites) { item in
+                                ForEach(favorites.map(appState.displayed)) { item in
                                     if item.type == "Audio" {
                                         Button {
                                             appState.play(item: item)
@@ -167,6 +172,7 @@ struct LibraryOverviewView: View {
                                             .frame(width: 124)
                                         }
                                         .buttonStyle(.plain)
+                                        .osmItemMenu(item)
                                     } else {
                                         NavigationLink(value: item) {
                                             OSMPosterCard(
@@ -177,6 +183,7 @@ struct LibraryOverviewView: View {
                                             .frame(width: 124)
                                         }
                                         .buttonStyle(.plain)
+                                        .osmItemMenu(item)
                                     }
                                 }
                             }
@@ -197,9 +204,14 @@ struct LibraryOverviewView: View {
             MediaDetailView(itemId: item.id, initialItem: item)
         }
         .refreshable { await load() }
-        .task { await load() }
+        .task {
+            if !hasLoaded { await load() }
+        }
         .onChange(of: appState.homeRefreshRevision) { _, _ in
             Task { await load() }
+        }
+        .onUserDataChange { change in
+            favorites = favorites.map { $0.applying(change) }
         }
     }
 
@@ -209,10 +221,15 @@ struct LibraryOverviewView: View {
         defer { isLoading = false }
         async let libs = api.fetchLibraryViews()
         async let favs = api.fetchFavoriteItems(limit: 20)
-        let loadedLibraries = (try? await libs) ?? []
-        libraries = loadedLibraries
-        favorites = (try? await favs)?.items ?? []
-        for lib in loadedLibraries where lib.collectionType?.lowercased() == "photos" {
+        let loadedLibraries = try? await libs
+        let loadedFavorites = (try? await favs)?.items
+        // Keep what is on screen when a background refresh fails.
+        if let loadedLibraries {
+            libraries = loadedLibraries
+            hasLoaded = true
+        }
+        if let loadedFavorites { favorites = loadedFavorites }
+        for lib in libraries where lib.collectionType?.lowercased() == "photos" {
             if let numId = OSMAPIClient.numericLibraryId(from: lib.id),
                let page = try? await api.fetchPhotos(libraryId: numId, start: 0, limit: 1),
                page.total > 0 {
@@ -311,7 +328,7 @@ struct LibraryItemsView: View {
                 }
 
                 LazyVGrid(columns: columns, spacing: 16) {
-                    ForEach(items) { item in
+                    ForEach(items.map(appState.displayed)) { item in
                         Group {
                             if item.type == "Audio" {
                                 Button {
@@ -335,6 +352,7 @@ struct LibraryItemsView: View {
                                 .buttonStyle(.plain)
                             }
                         }
+                        .osmItemMenu(item)
                         .onAppear {
                             if item.id == items.last?.id, hasMore, !isLoading {
                                 triggerReload(reset: false)
@@ -358,14 +376,22 @@ struct LibraryItemsView: View {
         .navigationDestination(for: OSMMediaItem.self) { item in
             MediaDetailView(itemId: item.id, initialItem: item)
         }
+        .refreshable {
+            await reload(reset: true)
+        }
         .task {
+            // Runs again when coming back from a detail page or another tab: keep the loaded items.
+            guard items.isEmpty, !isLoading else { return }
             let saved = await appState.preferencesStore.sortPreference(for: library.id, scope: appState.preferenceScope)
             sortBy = saved.sortBy
             sortOrder = saved.sortOrder
             triggerReload(reset: true)
         }
-        .onDisappear {
-            loadTask?.cancel()
+        .onChange(of: appState.userStateRevision) { _, _ in
+            Task { await refreshLoadedItems() }
+        }
+        .onUserDataChange { change in
+            items = items.map { $0.applying(change) }
         }
     }
 
@@ -390,6 +416,25 @@ struct LibraryItemsView: View {
                 await reload(reset: false)
             }
         }
+    }
+
+    /// Updates the already loaded range in place, without touching the scroll position.
+    private func refreshLoadedItems() async {
+        guard let api = appState.api, !items.isEmpty, sortBy != "Random" else { return }
+        let request = (sortBy, sortOrder, watchedFilter)
+        let sessionID = appState.sessionID
+        guard let page = try? await api.fetchLibraryItems(
+            parentId: library.id,
+            sortBy: request.0,
+            sortOrder: request.1,
+            filters: request.2.isEmpty ? nil : request.2,
+            startIndex: 0,
+            limit: items.count
+        ) else { return }
+        guard !items.isEmpty, request == (sortBy, sortOrder, watchedFilter), appState.sessionID == sessionID else { return }
+        items = items.refreshed(with: page.items, reachedEnd: page.items.count >= page.totalRecordCount)
+        totalCount = page.totalRecordCount
+        hasMore = items.count < page.totalRecordCount
     }
 
     private func reload(reset: Bool) async {
@@ -434,6 +479,7 @@ struct LibraryItemsView: View {
             }
             totalCount = page.totalRecordCount
             hasMore = items.count < page.totalRecordCount && !page.items.isEmpty
+            OSMImagePipeline.prefetch(page.items.map { appState.imageURL(for: $0, type: "Primary", maxWidth: 360) })
         }
     }
 }
