@@ -1,8 +1,11 @@
 import AetherEngine
 import Combine
+import CoreGraphics
 import Foundation
 import OSMCore
-import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Primary iOS/iPadOS hardware decoding playback backend powered by `AetherEngine`.
 ///
@@ -29,6 +32,12 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     private var diagnostics = OSMPlayerDiagnostics()
     private var currentDuration: TimeInterval = 0
     private var currentTimeValue: TimeInterval = 0
+    private var restoreGeneration = 0
+    private var isRestoring = false
+
+    /// While the video is released in the background and rebuilt afterwards the engine publishes empty tracks, a zero
+    /// clock and passing states. None of that is playback the session should follow.
+    private var holdsEngineState: Bool { isRestoring || engine.needsForegroundVideoRestore }
 
     public init() throws {
         let instance = try AetherEngine()
@@ -41,32 +50,16 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         engine.$state
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
-                guard let self else { return }
-                let mapped: OSMPlaybackStatus
-                switch state {
-                case .idle:
-                    mapped = .idle
-                case .loading:
-                    mapped = .loading
-                case .playing:
-                    mapped = .playing
-                case .paused:
-                    mapped = .paused
-                case .seeking:
-                    mapped = .buffering
-                case .ended:
-                    mapped = .ended
-                case .error(let message):
-                    mapped = .failed(message)
-                }
-                self.onStatusChange?(mapped)
+                // A released video is always a paused one, and that much the session has to know.
+                guard let self, !self.holdsEngineState || (state == .paused && !self.isRestoring) else { return }
+                self.onStatusChange?(Self.status(for: state))
             }
             .store(in: &cancellables)
 
         engine.clock.$currentTime
             .receive(on: DispatchQueue.main)
             .sink { [weak self] time in
-                guard let self else { return }
+                guard let self, !self.holdsEngineState else { return }
                 self.currentTimeValue = time
                 self.onTimeChange?(time, self.currentDuration)
             }
@@ -75,7 +68,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         engine.$duration
             .receive(on: DispatchQueue.main)
             .sink { [weak self] duration in
-                guard let self else { return }
+                guard let self, !self.holdsEngineState else { return }
                 self.currentDuration = duration
                 self.onTimeChange?(self.currentTimeValue, duration)
             }
@@ -125,20 +118,8 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         )
         .receive(on: DispatchQueue.main)
         .sink { [weak self] audios, activeAudio, subs, activeSub in
-            guard let self else { return }
-            let audioList = audios.map {
-                OSMPlayerTrack(id: $0.id, title: $0.name, language: $0.language, codec: $0.codec, isExternal: false)
-            }
-            let subList = subs.map {
-                OSMPlayerTrack(
-                    id: $0.id,
-                    title: $0.name,
-                    language: $0.language,
-                    codec: $0.codec,
-                    isExternal: $0.id >= Self.externalSubtitleTrackIDBase
-                )
-            }
-            self.onTracksChange?(audioList, activeAudio, subList, activeSub)
+            guard let self, !self.holdsEngineState else { return }
+            self.publishTracks(audios, activeAudio, subs, activeSub)
         }
         .store(in: &cancellables)
 
@@ -192,13 +173,95 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
             if let displaySize, displaySize.width > 0, displaySize.height > 0 {
                 self.onVideoSizeChange?(displaySize)
             } else if width > 0, height > 0 {
-                self.onVideoSizeChange?(CGSize(width: CGFloat(width), height: CGFloat(height)))
+                let displayWidth = Double(width) * self.engine.sourceVideoPixelAspectRatio
+                self.onVideoSizeChange?(CGSize(width: displayWidth, height: Double(height)))
             }
         }
         .store(in: &cancellables)
     }
 
+    private func publishTracks(_ audios: [TrackInfo], _ activeAudio: Int?, _ subs: [TrackInfo], _ activeSub: Int?) {
+        let audioList = audios.map {
+            OSMPlayerTrack(id: $0.id, title: $0.name, language: $0.language, codec: $0.codec, isExternal: false)
+        }
+        let subList = subs.map {
+            OSMPlayerTrack(
+                id: $0.id,
+                title: $0.name,
+                language: $0.language,
+                codec: $0.codec,
+                isExternal: $0.id >= Self.externalSubtitleTrackIDBase
+            )
+        }
+        onTracksChange?(audioList, activeAudio, subList, activeSub)
+    }
+
+    private static func status(for state: PlaybackState) -> OSMPlaybackStatus {
+        switch state {
+        case .idle: return .idle
+        case .loading: return .loading
+        case .playing: return .playing
+        case .paused: return .paused
+        case .seeking: return .buffering
+        case .ended: return .ended
+        case .error(let message): return .failed(message)
+        }
+    }
+
+    public var needsRestore: Bool { engine.needsForegroundVideoRestore }
+
+    /// Rebuilds a video the engine released in the background, paused at the same position with the same tracks.
+    public func restoreAfterBackground() async throws {
+        restoreGeneration += 1
+        let generation = restoreGeneration
+        isRestoring = true
+        var failure: Error?
+        do {
+            try await engine.reloadAtCurrentPosition { $0.autoplay = false }
+            // A paused load returns before there is a picture. In the background none may come at all.
+            while generation == restoreGeneration {
+                if case .error(let message) = engine.state {
+                    failure = OSMPlaybackRestoreError(errorDescription: message)
+                    break
+                }
+                if engine.state != .loading, engine.state != .seeking,
+                   engine.hasFirstFrameReadyForDisplay || Self.isInBackground { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        } catch {
+            failure = error
+        }
+        // Let everything the rebuild published on the main queue pass before listening again.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        guard generation == restoreGeneration else { throw CancellationError() }
+        isRestoring = false
+        if let failure { throw failure }
+
+        currentTimeValue = engine.currentTime
+        currentDuration = engine.duration
+        onTimeChange?(currentTimeValue, currentDuration)
+        publishTracks(engine.audioTracks, engine.activeAudioTrackIndex, engine.subtitleTracks, engine.activeSubtitleTrackIndex)
+        onStatusChange?(Self.status(for: engine.state))
+    }
+
+    private static var isInBackground: Bool {
+        #if canImport(UIKit)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
+
+    /// A new load or a stop takes over from a restore still running.
+    private func abandonRestore() {
+        restoreGeneration += 1
+        isRestoring = false
+    }
+
     public func load(_ request: OSMPlaybackLoadRequest) async throws {
+        abandonRestore()
         diagnostics = OSMPlayerDiagnostics()
         onDiagnosticsChange?(diagnostics)
         currentTimeValue = request.startPosition
@@ -231,7 +294,10 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     public func play() { engine.play() }
     public func pause() { engine.pause() }
     public func togglePlayPause() { engine.togglePlayPause() }
-    public func stop() { engine.stop() }
+    public func stop() {
+        abandonRestore()
+        engine.stop()
+    }
     public func setRate(_ rate: Float) { engine.setRate(rate) }
 
     public func seek(to seconds: TimeInterval) async {
@@ -258,10 +324,6 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         _ = await AetherEngine.prewarm(url: url, httpHeaders: httpHeaders)
     }
 
-    public func setFillsScreen(_ fills: Bool) {
-        engine.videoGravity = fills ? .resizeAspectFill : .resizeAspect
-    }
-
     /// Decodes a still from data the engine already holds. `nil` when that position is not cached.
     public func scrubStill(at seconds: TimeInterval) async -> CGImage? {
         guard engine.supportsCacheBackedStills else { return nil }
@@ -284,15 +346,6 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     }
 }
 
-public struct OSMAetherVideoSurface: View {
-    public let backend: AetherPlayerBackend
-
-    public init(backend: AetherPlayerBackend) {
-        self.backend = backend
-    }
-
-    public var body: some View {
-        AetherPlayerSurface(engine: backend.engine)
-            .background(Color.black)
-    }
+private struct OSMPlaybackRestoreError: LocalizedError {
+    let errorDescription: String?
 }

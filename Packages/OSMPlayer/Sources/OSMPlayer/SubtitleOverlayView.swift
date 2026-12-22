@@ -1,4 +1,5 @@
 import CoreGraphics
+import OSMCore
 import SwiftUI
 
 /// Renders text & bitmap (PGS / DVB / DVD) subtitles produced by `AetherEngine` aligned to the
@@ -10,7 +11,8 @@ public struct OSMSubtitleOverlayView: View {
     public let scale: Double
     public let bottomPadding: CGFloat
     public let videoSize: CGSize
-    public let fillsScreen: Bool
+    /// Where the zoomed picture is. Bitmap subtitles belong to it; text keeps its place on screen.
+    public let pictureRect: CGRect?
 
     public init(
         cues: [OSMRenderedSubtitleCue],
@@ -19,7 +21,7 @@ public struct OSMSubtitleOverlayView: View {
         scale: Double = 1.0,
         bottomPadding: CGFloat = 28,
         videoSize: CGSize = .zero,
-        fillsScreen: Bool = false
+        pictureRect: CGRect? = nil
     ) {
         self.cues = cues
         self.currentTime = currentTime
@@ -27,7 +29,7 @@ public struct OSMSubtitleOverlayView: View {
         self.scale = scale
         self.bottomPadding = bottomPadding
         self.videoSize = videoSize
-        self.fillsScreen = fillsScreen
+        self.pictureRect = pictureRect
     }
 
     private var activeCues: [OSMRenderedSubtitleCue] {
@@ -58,7 +60,7 @@ public struct OSMSubtitleOverlayView: View {
                         cgImage: cgImage,
                         position: position,
                         canvasSize: canvasSize,
-                        videoRect: videoRect,
+                        videoRect: pictureRect ?? videoRect,
                         container: container
                     )
                     if rect.width > 0, rect.height > 0 {
@@ -94,7 +96,9 @@ public struct OSMSubtitleOverlayView: View {
                     if isPortrait {
                         // In portrait, tuck text subtitles snugly right below the video frame
                         // (top-aligned at videoRect.maxY + 8) regardless of 1 or 2 lines.
-                        let topOffset = min(videoRect.maxY + 8, max(16, container.height - max(bottomPadding, 44) - 60))
+                        let topOffset = OSMSubtitleStrip(
+                            container: container, picture: videoRect, bottomPadding: bottomPadding, scale: scale
+                        ).top
                         textStack
                             .padding(.top, topOffset)
                             .frame(width: container.width, height: container.height, alignment: .top)
@@ -113,20 +117,7 @@ public struct OSMSubtitleOverlayView: View {
     }
 
     private func computeVideoRect(in container: CGSize) -> CGRect {
-        guard container.width > 0, container.height > 0 else { return .zero }
-        let effectiveVideo = (videoSize.width > 0 && videoSize.height > 0)
-            ? videoSize
-            : CGSize(width: 16, height: 9)
-        let scales = [container.width / effectiveVideo.width, container.height / effectiveVideo.height]
-        let videoScale = (fillsScreen ? scales.max() : scales.min()) ?? 1
-        let w = effectiveVideo.width * videoScale
-        let h = effectiveVideo.height * videoScale
-        return CGRect(
-            x: (container.width - w) / 2,
-            y: (container.height - h) / 2,
-            width: w,
-            height: h
-        )
+        OSMVideoZoomGeometry(container: container, video: videoSize).fitted
     }
 
     /// Maps a PGS/DVB/DVD bitmap cue onto the on-screen video rect following AetherEngine's

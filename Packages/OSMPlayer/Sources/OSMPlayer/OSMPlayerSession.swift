@@ -58,7 +58,10 @@ public final class OSMPlayerSession {
     public private(set) var previewThumbnails: OSMPreviewThumbnails?
     /// Keeps the countdown from moving on under the user's finger.
     public private(set) var isScrubbing = false
-    public private(set) var isFillingScreen = false
+    /// The video is being rebuilt after the engine released it in the background. Playback counts as paused meanwhile.
+    public private(set) var isRestoring = false
+    /// What the play button was last set to during that rebuild.
+    public private(set) var playsAfterRestore = false
 
     public private(set) var danmakuComments: [OSMDanmakuComment] = []
     public var danmakuConfig = OSMDanmakuConfig()
@@ -92,6 +95,7 @@ public final class OSMPlayerSession {
     }
 
     private static let prewarmLead: TimeInterval = 120
+    private static let restorePatience: TimeInterval = 20
 
     private let backend: (any OSMPlayerBackendProtocol)?
     private let subtitleTranslation = OSMSubtitleTranslationController()
@@ -105,6 +109,8 @@ public final class OSMPlayerSession {
     private var backendLoadGeneration: UInt64 = 0
     private var seekTarget: TimeInterval?
     private var nextLookup: Task<Void, Never>?
+    private var restoreTask: Task<Void, Never>?
+    private var trackChangesAfterRestore: [() -> Void] = []
     private var seekGeneration: UInt64 = 0
     private var externalSubtitleStreams: [OSMMediaStream] = []
     private var upNext = OSMUpNextCountdown()
@@ -577,7 +583,53 @@ public final class OSMPlayerSession {
     // MARK: - Transport Controls
 
     public func togglePlayPause() {
-        backend?.togglePlayPause()
+        if isRestoring {
+            playsAfterRestore.toggle()
+        } else if backend?.needsRestore == true {
+            restoreAfterBackground(thenPlay: true)
+        } else {
+            backend?.togglePlayPause()
+        }
+    }
+
+    /// Brings back a video the engine released while the app was in the background: paused where it was, or playing if
+    /// the user asks for that before it is ready. Does nothing when nothing was released.
+    public func restoreAfterBackground(thenPlay: Bool = false) {
+        guard activeReportContext != nil, !isRestoring, let backend, backend.needsRestore else { return }
+        isRestoring = true
+        playsAfterRestore = thenPlay
+        trackChangesAfterRestore = []
+        let gen = loadGeneration
+        restoreTask = Task {
+            // The engine keeps reconnecting for minutes. Offer a retry long before that; if the video does come back
+            // after all, its status replaces the failure.
+            let patience = Task {
+                try await Task.sleep(for: .seconds(Self.restorePatience))
+                if loadGeneration == gen { status = .failed("服务器没有响应") }
+            }
+            defer { patience.cancel() }
+            do {
+                try await backend.restoreAfterBackground()
+                patience.cancel()
+                guard loadGeneration == gen else { return }
+                // First of all: changing the audio track rebuilds the video again, from where it is by then.
+                while let target = seekTarget {
+                    await backend.seek(to: target)
+                    guard loadGeneration == gen else { return }
+                    if seekTarget == target { seekTarget = nil }
+                }
+                isRestoring = false
+                for change in trackChangesAfterRestore { change() }
+                // The speed belongs to the loaded item, see `load`.
+                if playbackRate != 1 { backend.setRate(playbackRate) }
+                if playsAfterRestore { backend.play() }
+            } catch {
+                guard loadGeneration == gen else { return }
+                isRestoring = false
+                seekTarget = nil
+                status = .failed(error.localizedDescription)
+            }
+        }
     }
 
     public func seek(to seconds: TimeInterval) async {
@@ -591,6 +643,9 @@ public final class OSMPlayerSession {
         upNext.didSeek()
         upNextSeconds = nil
         subtitleTranslation.notifySeek(to: clamped)
+        // Carried out once the video is back.
+        restoreAfterBackground()
+        guard !isRestoring else { return }
         await backend?.seek(to: clamped)
         if seekGeneration == generation { seekTarget = nil }
     }
@@ -635,11 +690,6 @@ public final class OSMPlayerSession {
         backend?.setRate(active ? 2 : playbackRate)
     }
 
-    public func setFillsScreen(_ fills: Bool) {
-        isFillingScreen = fills
-        aetherBackend?.setFillsScreen(fills)
-    }
-
     public func previewStill(at seconds: TimeInterval) async -> CGImage? {
         await aetherBackend?.scrubStill(at: seconds)
     }
@@ -648,8 +698,13 @@ public final class OSMPlayerSession {
         Task { await aetherBackend?.releaseScrubStills() }
     }
 
+    /// The engine knows no tracks while it rebuilds the video.
+    private func changeTrack(_ change: @escaping () -> Void) {
+        if isRestoring { trackChangesAfterRestore.append(change) } else { change() }
+    }
+
     public func selectAudioTrack(id: Int) {
-        backend?.selectAudioTrack(id: id)
+        changeTrack { [backend] in backend?.selectAudioTrack(id: id) }
         // Save per-season audio ordinal lock (`etkn-tv` behavior), partitioned by account scope
         if let item, let seriesId = item.seriesId, let season = item.parentIndexNumber,
            let ordinal = audioTracks.firstIndex(where: { $0.id == id }),
@@ -662,7 +717,7 @@ public final class OSMPlayerSession {
 
     public func enableSubtitleTranslation() {
         guard subtitleTranslation.isAvailable else { return }
-        backend?.selectSubtitleTrack(id: nil)
+        changeTrack { [backend] in backend?.selectSubtitleTrack(id: nil) }
         activeSubtitleTrackId = nil
         rememberSubtitle(.translation)
         subtitleTranslation.setEnabled(true)
@@ -671,7 +726,7 @@ public final class OSMPlayerSession {
 
     public func selectSubtitleTrack(id: Int?) {
         subtitleTranslation.setEnabled(false)
-        backend?.selectSubtitleTrack(id: id)
+        changeTrack { [backend] in backend?.selectSubtitleTrack(id: id) }
         guard let id, id >= 0 else {
             rememberSubtitle(.off)
             return
@@ -762,6 +817,9 @@ public final class OSMPlayerSession {
 
         let consumed = activeReportContext
         activeReportContext = nil
+        restoreTask?.cancel()
+        restoreTask = nil
+        isRestoring = false
 
         let pos = currentTime
         if let consumed {
@@ -813,8 +871,9 @@ public final class OSMPlayerSession {
             if !isScrubbing { finish() }
             return
         }
+        let changed = status != newStatus
         status = newStatus
-        if newStatus == .paused {
+        if newStatus == .paused, changed {
             reportProgress()
         }
     }

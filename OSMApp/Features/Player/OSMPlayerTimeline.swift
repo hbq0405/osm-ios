@@ -182,6 +182,7 @@ private struct OSMScrubPreview: View {
 
 struct OSMPlayerSubtitleLayer: View {
     let session: OSMPlayerSession
+    let zoom: OSMVideoZoom
     let bottomPadding: CGFloat
 
     var body: some View {
@@ -192,7 +193,7 @@ struct OSMPlayerSubtitleLayer: View {
             scale: session.subtitleScale,
             bottomPadding: bottomPadding,
             videoSize: session.videoPresentationSize,
-            fillsScreen: session.isFillingScreen
+            pictureRect: zoom.pictureRect
         )
     }
 }

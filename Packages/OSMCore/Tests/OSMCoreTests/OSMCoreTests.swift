@@ -795,6 +795,70 @@ struct OSMCoreTests {
 
     // MARK: - 10. Browsing Continuity: Playback Target, User State & Image Cache Isolation
 
+    @Test("Zoomed picture stays centred or covers the screen and never shows more than its own bars")
+    func videoZoomGeometry() {
+        // 16:9 in a portrait phone: bars above and below.
+        let portrait = OSMVideoZoomGeometry(container: CGSize(width: 400, height: 900), video: CGSize(width: 1920, height: 1080))
+        #expect(portrait.fitted == CGRect(x: 0, y: 337.5, width: 400, height: 225))
+        #expect(portrait.fillScale == 4)
+        #expect(portrait.maximumScale == 5)
+
+        // Not tall enough yet: free sideways, centred vertically whatever is asked for.
+        let twice = portrait.pictureRect(offset: portrait.offset(center: CGPoint(x: 0, y: 0), scale: 2), scale: 2)
+        #expect(twice.minX == 0)
+        #expect(twice.midY == 450)
+
+        // Past filling: every corner stops exactly at the screen edge.
+        for corner in [CGPoint(x: -1, y: -1), CGPoint(x: 2, y: 2)] {
+            let rect = portrait.pictureRect(offset: portrait.offset(center: corner, scale: 5), scale: 5)
+            #expect(corner.x < 0 ? rect.minX == 0 && rect.minY == 0 : rect.maxX == 400 && rect.maxY == 900)
+        }
+
+        // Below the original size it shrinks around the middle.
+        #expect(portrait.inset(scale: 0.5) == CGSize(width: 100, height: 225))
+
+        // Rotation keeps the visible part where the edges allow it.
+        let landscape = OSMVideoZoomGeometry(container: CGSize(width: 900, height: 400), video: CGSize(width: 1920, height: 1080))
+        let center = CGPoint(x: 0.6, y: 0.45)
+        let kept = landscape.center(offset: landscape.offset(center: center, scale: 3), scale: 3)
+        #expect(abs(kept.x - center.x) < 0.001 && abs(kept.y - center.y) < 0.001)
+
+        #expect(portrait.settledScale(0.7) == 1)
+        #expect(portrait.settledScale(1.02) == 1)
+        #expect(portrait.settledScale(2.3) == 2.3)
+        #expect(portrait.settledScale(3.9) == 4)
+        #expect(portrait.settledScale(9) == 5)
+        // A very wide film needs more than the usual maximum to fill a portrait screen.
+        let wide = OSMVideoZoomGeometry(container: CGSize(width: 400, height: 900), video: CGSize(width: 2390, height: 1000))
+        #expect(wide.maximumScale == wide.fillScale && wide.fillScale > 5)
+    }
+
+    @Test("Buttons sit below the subtitles where they fit and above them otherwise")
+    func subtitleStrip() {
+        func strip(_ width: CGFloat, _ height: CGFloat, bottomPadding: CGFloat, scale: Double = 1) -> OSMSubtitleStrip {
+            let size = CGSize(width: width, height: height)
+            let picture = OSMVideoZoomGeometry(container: size, video: CGSize(width: 1920, height: 1080)).fitted
+            return OSMSubtitleStrip(container: size, picture: picture, bottomPadding: bottomPadding, scale: scale)
+        }
+        // Tall phone, controls shown (173 + 34): a button fits between subtitles and controls, a card does not.
+        let tall = strip(402, 874, bottomPadding: 207)
+        #expect(tall.clearance(height: 40, preferred: 207) == 207)
+        let card = tall.clearance(height: 106, preferred: 207)
+        #expect(874 - card <= tall.top)
+        // Controls hidden: room for both.
+        #expect(strip(402, 874, bottomPadding: 24).clearance(height: 106, preferred: 72) == 72)
+
+        // Small phone, controls shown: not even the button fits.
+        let small = strip(375, 667, bottomPadding: 173)
+        #expect(667 - small.clearance(height: 40, preferred: 173) <= small.top)
+
+        // Landscape: subtitles are at the very bottom, so always above, and higher for larger text.
+        let wide = strip(874, 402, bottomPadding: 24)
+        let large = strip(874, 402, bottomPadding: 24, scale: 1.5)
+        #expect(402 - wide.clearance(height: 40, preferred: 59) <= wide.top)
+        #expect(large.clearance(height: 40, preferred: 59) > wide.clearance(height: 40, preferred: 59))
+    }
+
     @Test("Image cache keys drop token, host and port but stay isolated per server and user")
     func imageCacheKeyIsolation() throws {
         let alice = OSMPreferenceScope(serverId: "srv-1", serverEntry: "https://a.example", userId: "alice")

@@ -7,6 +7,7 @@ import UIKit
 struct OSMFullScreenPlayerView: View {
     @Environment(OSMAppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     let launch: OSMPlaybackLaunch
 
@@ -22,6 +23,9 @@ struct OSMFullScreenPlayerView: View {
     @State private var seekFeedback: SeekFeedback?
     @State private var levelFeedback: LevelFeedback?
     @State private var isCompactWidth = true
+    @State private var bottomInset: CGFloat = 0
+    @State private var screenSize: CGSize = .zero
+    @State private var zoom = OSMVideoZoom()
 
     private struct SeekFeedback: Equatable {
         let forward: Bool
@@ -53,6 +57,30 @@ struct OSMFullScreenPlayerView: View {
     private var showsControls: Bool { controlsVisible && !isLocked }
     /// The progress bar also shows while dragging across the picture with the controls hidden.
     private var showsBottomBar: Bool { showsControls || scrub.isActive }
+    private var showsTransport: Bool {
+        if case .failed = session.status { return false }
+        return showsControls && !scrub.isActive && session.status != .ended
+    }
+    /// Height of the progress bar and the buttons around it, above the safe area.
+    private var bottomBarHeight: CGFloat { isCompactWidth ? 173 : 109 }
+    /// Distance of text subtitles from the bottom of the screen. While dragging in a wide window they take the place of the
+    /// hidden buttons below the progress bar, because the preview is above it.
+    private var subtitleBottom: CGFloat {
+        guard showsBottomBar, isCompactWidth || !scrub.isActive else { return 24 }
+        return bottomBarHeight + bottomInset
+    }
+    /// Distance of the skip button or the up-next card from the safe area, clear of text subtitles.
+    private func promptBottom(height: CGFloat) -> CGFloat {
+        let preferred = showsBottomBar ? bottomBarHeight : 38
+        guard session.activeSubtitleTrackId != nil || session.isSubtitleTranslationActive else { return preferred }
+        let strip = OSMSubtitleStrip(
+            container: screenSize,
+            picture: OSMVideoZoomGeometry(container: screenSize, video: session.videoPresentationSize).fitted,
+            bottomPadding: subtitleBottom,
+            scale: session.subtitleScale
+        )
+        return strip.clearance(height: height, preferred: preferred + bottomInset) - bottomInset
+    }
 
     // The playback clock ticks about ten times a second: only leaf views may read `session.currentTime`.
     var body: some View {
@@ -61,19 +89,21 @@ struct OSMFullScreenPlayerView: View {
 
             // Active Hardware Video Render Surface (AetherEngine)
             if let aether = session.aetherBackend {
-                OSMAetherVideoSurface(backend: aether)
+                OSMAetherVideoSurface(backend: aether, zoom: zoom, videoSize: session.videoPresentationSize)
                     .ignoresSafeArea()
             }
 
             // Subtitle Overlay Layer (embedded/external text, PGS bitmap, and live subtitle translation)
-            OSMPlayerSubtitleLayer(session: session, bottomPadding: showsBottomBar ? 116 : 24)
+            OSMPlayerSubtitleLayer(
+                session: session, zoom: zoom, bottomPadding: subtitleBottom
+            )
 
             // Danmaku Overlay Layer
             OSMPlayerDanmakuLayer(session: session)
                 .ignoresSafeArea()
 
             // Gesture Capture Layer
-            OSMPlayerGestureOverlay(isLocked: isLocked, onEvent: handleGesture)
+            OSMPlayerGestureOverlay(zoom: zoom, isLocked: isLocked, onEvent: handleGesture)
                 .ignoresSafeArea()
 
             gestureFeedback
@@ -143,6 +173,17 @@ struct OSMFullScreenPlayerView: View {
             proxy.size.width < 560
         } action: { compact in
             isCompactWidth = compact
+        }
+        .onGeometryChange(for: CGFloat.self, of: \.safeAreaInsets.bottom) { bottomInset = $0 }
+        .onGeometryChange(for: CGSize.self) { proxy in
+            let insets = proxy.safeAreaInsets
+            return CGSize(
+                width: proxy.size.width + insets.leading + insets.trailing,
+                height: proxy.size.height + insets.top + insets.bottom
+            )
+        } action: { screenSize = $0 }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { session.restoreAfterBackground() }
         }
         .sheet(isPresented: $showTrackSheet) {
             trackAndSubtitleSheet
@@ -223,10 +264,6 @@ struct OSMFullScreenPlayerView: View {
             levelFeedback = LevelFeedback(level: level, value: value)
         case .levelEnded:
             withAnimation(.easeOut(duration: 0.3)) { levelFeedback = nil }
-        case .fillScreen(let fills):
-            guard fills != session.isFillingScreen else { return }
-            session.setFillsScreen(fills)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
     }
 
@@ -243,8 +280,6 @@ struct OSMFullScreenPlayerView: View {
                 .shadow(color: .black.opacity(0.7), radius: 6)
                 .frame(width: 110)
                 .padding(.horizontal, isCompactWidth ? 8 : 60)
-                // Clear of the seek button in the same place while the controls show.
-                .offset(y: showsControls ? -90 : 0)
                 if !seekFeedback.forward { Spacer() }
             }
             .allowsHitTesting(false)
@@ -304,13 +339,14 @@ struct OSMFullScreenPlayerView: View {
             .padding(.bottom, 12)
             .background(
                 LinearGradient(colors: [.black.opacity(0.78), .clear], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea(edges: .top)
+                    .ignoresSafeArea(edges: [.top, .horizontal])
             )
             .osmPlayerControl(visible: showsControls && !scrub.isActive)
 
             Spacer(minLength: 0)
 
             VStack(spacing: 12) {
+                if isCompactWidth { transportButtons }
                 if showsBottomBar, session.status != .ended {
                     OSMPlayerTimeline(session: session, scrub: scrub)
                         .frame(height: 31)
@@ -325,7 +361,7 @@ struct OSMFullScreenPlayerView: View {
             .padding(.bottom, 14)
             .background(
                 LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea(edges: .bottom)
+                    .ignoresSafeArea(edges: [.bottom, .horizontal])
             )
             .osmPlayerControl(visible: showsBottomBar)
         }
@@ -351,6 +387,7 @@ struct OSMFullScreenPlayerView: View {
 
     private var topActions: some View {
         HStack(spacing: 10) {
+            if zoom.isZoomed { OSMPlayerZoomResetButton(zoom: zoom) }
             danmakuToggleButton
             Button {
                 isLocked = true
@@ -390,7 +427,7 @@ struct OSMFullScreenPlayerView: View {
                 }
                 .pickerStyle(.menu)
             }
-            Toggle(isOn: Binding(get: { session.isFillingScreen }, set: { session.setFillsScreen($0) })) {
+            Toggle(isOn: Binding(get: { zoom.isFilling }, set: { zoom.setFilling($0) })) {
                 Label("画面填满屏幕", systemImage: "arrow.up.left.and.arrow.down.right")
             }
             Toggle(isOn: $showStatsHUD.animation()) {
@@ -411,14 +448,40 @@ struct OSMFullScreenPlayerView: View {
             .contentShape(Circle())
     }
 
+    /// Both sides share the width left over by the transport buttons equally, which keeps those centred.
     private var bottomActions: some View {
+        HStack(spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                speedAndTracks(iconsOnly: false)
+                speedAndTracks(iconsOnly: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !isCompactWidth { transportButtons }
+
+            Group {
+                if item.type == "Episode", item.seriesId != nil {
+                    Button {
+                        showEpisodeSheet = true
+                    } label: {
+                        pillLabel("选集", systemImage: "list.bullet")
+                    }
+                } else {
+                    Color.clear.frame(height: 1)
+                }
+            }
+            .frame(maxWidth: isCompactWidth ? nil : .infinity, alignment: .trailing)
+        }
+    }
+
+    private func speedAndTracks(iconsOnly: Bool) -> some View {
         HStack(spacing: 10) {
             Menu {
                 Picker("倍速", selection: Binding(get: { session.playbackRate }, set: { session.setRate($0) })) {
                     ForEach(speedChoices, id: \.self) { Text(String(format: "%.3gx", $0)).tag($0) }
                 }
             } label: {
-                pillLabel(String(format: "%.3gx", session.playbackRate), systemImage: "speedometer")
+                pillLabel(iconsOnly ? nil : String(format: "%.3gx", session.playbackRate), systemImage: "speedometer")
             }
             .accessibilityLabel("倍速")
 
@@ -426,38 +489,33 @@ struct OSMFullScreenPlayerView: View {
                 showTrackSheet = true
             } label: {
                 pillLabel(
-                    session.isSubtitleTranslationActive ? "实时字幕" : "字幕音轨",
+                    iconsOnly ? nil : session.isSubtitleTranslationActive ? "实时字幕" : "字幕音轨",
                     systemImage: session.isSubtitleTranslationActive ? "sparkles" : "text.bubble",
                     tint: session.isSubtitleTranslationActive ? appState.accentColor : nil
                 )
             }
-
-            Spacer(minLength: 0)
-
-            if item.type == "Episode", item.seriesId != nil {
-                Button {
-                    showEpisodeSheet = true
-                } label: {
-                    pillLabel("选集", systemImage: "list.bullet")
-                }
-            }
+            .accessibilityLabel("字幕音轨")
         }
     }
 
-    private func pillLabel(_ title: String, systemImage: String, tint: Color? = nil) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.footnote.weight(.semibold).monospacedDigit())
-            .foregroundStyle(tint ?? .white)
-            .lineLimit(1)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 10)
-            .osmGlassPill(tint: tint)
-            .contentShape(Capsule())
+    private func pillLabel(_ title: String?, systemImage: String, tint: Color? = nil) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+            if let title { Text(title) }
+        }
+        .font(.footnote.weight(.semibold).monospacedDigit())
+        .foregroundStyle(tint ?? .white)
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 13)
+        .frame(minWidth: 44, minHeight: 44)
+        .osmGlassPill(tint: tint)
+        .contentShape(Capsule())
     }
 
     // MARK: - Center
 
-    /// Large transport buttons in reach of either thumb, or the loading, failure and end states in their place.
+    /// The middle stays free for the picture except while loading, after a failure and at the end.
     @ViewBuilder
     private var centerStage: some View {
         switch session.status {
@@ -469,24 +527,27 @@ struct OSMFullScreenPlayerView: View {
         case .ended:
             endedCard
         default:
-            if showsControls, !scrub.isActive {
-                transportButtons.transition(.opacity)
-            } else if session.status.isBusy, !scrub.isActive {
+            // While the controls show, the play button carries the short waits.
+            if session.status == .loading || session.isRestoring || (session.status.isBusy && !showsControls && !scrub.isActive) {
                 ProgressView().controlSize(.large).tint(appState.accentColor)
                     .allowsHitTesting(false)
             }
         }
     }
 
+    /// Never in the middle, where they would cover the picture: above the progress bar in narrow windows, otherwise on
+    /// the line below it.
     private var transportButtons: some View {
-        HStack(spacing: isCompactWidth ? 14 : 34) {
+        HStack(spacing: isCompactWidth ? 14 : 8) {
             let isEpisode = item.type == "Episode"
+            // A video on its way back after a background trip can already be told to play or not.
+            let isPlaying = session.isRestoring ? session.playsAfterRestore : session.status.isPlaying
             if isEpisode {
-                transportButton("backward.end.fill", size: 48, label: "上一集", enabled: session.previousEpisode != nil) {
+                transportButton("backward.end.fill", label: "上一集", enabled: session.previousEpisode != nil) {
                     if let previous = session.previousEpisode { session.play(previous) }
                 }
             }
-            transportButton("gobackward.10", size: 58, label: "快退 10 秒") {
+            transportButton("gobackward.10", label: "快退 10 秒") {
                 Task { await session.seekRelative(-Self.seekStep) }
             }
             Button {
@@ -494,41 +555,42 @@ struct OSMFullScreenPlayerView: View {
                 scheduleAutoHide()
             } label: {
                 Group {
-                    if session.status.isBusy {
-                        ProgressView().controlSize(.large).tint(.black)
+                    if session.status == .buffering {
+                        ProgressView().tint(.black)
                     } else {
-                        Image(systemName: session.status.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 32, weight: .bold))
+                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: isCompactWidth ? 24 : 20, weight: .bold))
                     }
                 }
-                .foregroundStyle(.black)
-                .frame(width: 76, height: 76)
+                .foregroundStyle(.black.opacity(session.status == .loading ? 0.35 : 1))
+                .frame(width: isCompactWidth ? 56 : 48, height: isCompactWidth ? 56 : 48)
                 .background(appState.accentColor, in: Circle())
             }
             .disabled(session.status.isBusy)
-            .accessibilityLabel(session.status.isPlaying ? "暂停" : "播放")
-            transportButton("goforward.10", size: 58, label: "快进 10 秒") {
+            .accessibilityLabel(isPlaying ? "暂停" : "播放")
+            transportButton("goforward.10", label: "快进 10 秒") {
                 Task { await session.seekRelative(Self.seekStep) }
             }
             if isEpisode {
-                transportButton("forward.end.fill", size: 48, label: "下一集", enabled: session.nextEpisode.episode != nil) {
+                transportButton("forward.end.fill", label: "下一集", enabled: session.nextEpisode.episode != nil) {
                     if let next = session.nextEpisode.episode { session.play(next) }
                 }
             }
         }
+        .osmPlayerControl(visible: showsTransport)
     }
 
     private func transportButton(
-        _ icon: String, size: CGFloat, label: String, enabled: Bool = true, action: @escaping () -> Void
+        _ icon: String, label: String, enabled: Bool = true, action: @escaping () -> Void
     ) -> some View {
         Button {
             action()
             scheduleAutoHide()
         } label: {
             Image(systemName: icon)
-                .font(.system(size: size * 0.42, weight: .semibold))
+                .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(.white.opacity(enabled ? 1 : 0.35))
-                .frame(width: size, height: size)
+                .frame(width: 44, height: 44)
                 .background(.black.opacity(0.5), in: Circle())
                 .contentShape(Circle())
         }
@@ -597,13 +659,14 @@ struct OSMFullScreenPlayerView: View {
                     Spacer()
                     if let next = session.nextEpisode.episode, let seconds = session.upNextSeconds {
                         upNextCard(next, seconds: seconds)
+                            .padding(.bottom, promptBottom(height: 106))
                     } else if let region = session.activeSkipRegion,
                               region.end < session.duration || session.nextEpisode.episode == nil {
                         skipButton(region)
+                            .padding(.bottom, promptBottom(height: 40))
                     }
                 }
                 .padding(.trailing, isCompactWidth ? 18 : 24)
-                .padding(.bottom, showsBottomBar ? 118 : 38)
             }
         }
     }
@@ -864,5 +927,30 @@ private extension View {
         opacity(visible ? 1 : 0)
             .allowsHitTesting(visible)
             .accessibilityHidden(!visible)
+    }
+}
+
+/// Shows how far the picture is zoomed in and brings the whole picture back. A view of its own because the scale changes
+/// with every step of a pinch.
+private struct OSMPlayerZoomResetButton: View {
+    let zoom: OSMVideoZoom
+
+    var body: some View {
+        Button {
+            zoom.setFilling(false)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                Text(String(format: "%.1f×", zoom.scale))
+            }
+            .font(.footnote.weight(.semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .fixedSize()
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .osmGlassPill()
+            .contentShape(Capsule())
+        }
+        .accessibilityLabel("恢复原始大小")
     }
 }

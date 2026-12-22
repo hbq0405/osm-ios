@@ -1,6 +1,7 @@
 import AVFoundation
 import MediaPlayer
 import OSMCore
+import OSMPlayer
 import SwiftUI
 import UIKit
 
@@ -16,12 +17,12 @@ enum OSMPlayerGestureEvent {
     case scrub(ScrubPhase, offset: Double)
     case level(Level, value: Double)
     case levelEnded
-    case fillScreen(Bool)
 }
 
 /// UIKit-backed gesture layer below the player controls. Buttons, the progress bar and sheets sit above it and
 /// therefore always win. While `isLocked` only a single tap gets through.
 struct OSMPlayerGestureOverlay: UIViewRepresentable {
+    let zoom: OSMVideoZoom
     let isLocked: Bool
     let onEvent: (OSMPlayerGestureEvent) -> Void
 
@@ -39,11 +40,12 @@ struct OSMPlayerGestureOverlay: UIViewRepresentable {
         tap.require(toFail: longPress)
         let pan = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.handlePan))
         pan.maximumNumberOfTouches = 1
-        let pinch = UIPinchGestureRecognizer(target: coordinator, action: #selector(Coordinator.handlePinch))
-        for recognizer in [longPress, tap, pan, pinch] {
+        for recognizer in [longPress, tap, pan] {
             recognizer.delegate = coordinator
             view.addGestureRecognizer(recognizer)
         }
+        // Two fingers belong to the picture.
+        zoom.attachGestures(to: view)
 
         // The only public way to set the system volume; it also keeps the system volume HUD away.
         coordinator.volumeView.frame = CGRect(x: -200, y: -200, width: 100, height: 40)
@@ -55,6 +57,7 @@ struct OSMPlayerGestureOverlay: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.overlay = self
+        zoom.setGesturesEnabled(!isLocked)
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
@@ -160,15 +163,6 @@ struct OSMPlayerGestureOverlay: UIViewRepresentable {
                     volumeView.subviews.lazy.compactMap { $0 as? UISlider }.first?.value = Float(value)
                 }
                 overlay.onEvent(.level(level, value: value))
-            }
-        }
-
-        @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
-            guard recognizer.state == .ended else { return }
-            if recognizer.scale > 1.1 {
-                overlay.onEvent(.fillScreen(true))
-            } else if recognizer.scale < 0.9 {
-                overlay.onEvent(.fillScreen(false))
             }
         }
     }

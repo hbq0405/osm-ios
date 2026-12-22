@@ -125,6 +125,10 @@ public protocol OSMPlayerBackendProtocol: AnyObject {
     func seek(to seconds: TimeInterval) async
     func selectAudioTrack(id: Int)
     func selectSubtitleTrack(id: Int?)
+    /// Whether the video was released in the background and has to be rebuilt before it can play again.
+    var needsRestore: Bool { get }
+    /// Rebuilds a released video, paused at the same position. Status, clock and tracks stay silent until it is back.
+    func restoreAfterBackground() async throws
     /// Fetches the opening bytes of a stream that will be loaded later with the same URL and headers.
     func prewarm(url: URL, httpHeaders: [String: String]) async
 }
