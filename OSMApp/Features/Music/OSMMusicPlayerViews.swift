@@ -155,12 +155,13 @@ struct OSMMusicNowPlayingSheet: View {
 
                         // Timeline Scrubber
                         VStack(spacing: 6) {
-                            Slider(
+                            OSMSeekSlider(
                                 value: Binding(
                                     get: { isScrubbing ? scrubPosition : player.currentTime },
                                     set: { scrubPosition = $0 }
                                 ),
-                                in: 0...max(1, player.duration),
+                                upperBound: max(1, player.duration),
+                                tint: appState.accentColor,
                                 onEditingChanged: { editing in
                                     isScrubbing = editing
                                     if !editing {
@@ -168,7 +169,6 @@ struct OSMMusicNowPlayingSheet: View {
                                     }
                                 }
                             )
-                            .tint(appState.accentColor)
 
                             HStack {
                                 Text(formatTime(isScrubbing ? scrubPosition : player.currentTime))

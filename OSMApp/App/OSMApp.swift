@@ -4,6 +4,7 @@ import SwiftUI
 
 @main
 struct OSMiOSApp: App {
+    @UIApplicationDelegateAdaptor private var appDelegate: OSMAppDelegate
     @State private var appState = OSMAppState()
 
     var body: some Scene {

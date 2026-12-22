@@ -75,17 +75,17 @@ struct OSMPlayerTimeline: View {
                     .allowsHitTesting(false)
                 }
 
-                Slider(
+                OSMSeekSlider(
                     value: Binding(
                         get: { scrub.isActive ? scrub.position : session.currentTime },
                         set: { scrub.move(to: $0) }
                     ),
-                    in: 0...max(1, session.duration),
+                    upperBound: max(1, session.duration),
+                    tint: appState.accentColor,
                     onEditingChanged: { editing in
                         if editing { scrub.begin() } else { scrub.commit() }
                     }
                 )
-                .tint(appState.accentColor)
                 .disabled(!session.canSeek)
                 .accessibilityLabel("播放进度")
                 .accessibilityValue(osmPlayerTime(session.currentTime))

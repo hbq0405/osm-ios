@@ -237,6 +237,7 @@ struct OSMFullScreenPlayerView: View {
         .onDisappear {
             hideControlsTask?.cancel()
             playback.pageDidClose()
+            OSMOrientation.endForcedLandscape()
         }
     }
 
@@ -508,19 +509,28 @@ struct OSMFullScreenPlayerView: View {
 
             if !isCompactWidth { transportButtons }
 
-            Group {
+            HStack(spacing: 10) {
                 if item.type == "Episode", item.seriesId != nil {
                     Button {
                         showEpisodeSheet = true
                     } label: {
                         pillLabel("选集", systemImage: "list.bullet")
                     }
-                } else {
-                    Color.clear.frame(height: 1)
                 }
+                if UIDevice.current.userInterfaceIdiom == .phone { fullScreenButton }
             }
             .frame(maxWidth: isCompactWidth ? nil : .infinity, alignment: .trailing)
         }
+    }
+
+    private var fullScreenButton: some View {
+        let isLandscape = screenSize.width > screenSize.height
+        return Button {
+            if isLandscape { OSMOrientation.leaveLandscape() } else { OSMOrientation.enterLandscape() }
+        } label: {
+            pillLabel(nil, systemImage: isLandscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+        }
+        .accessibilityLabel(isLandscape ? "退出全屏" : "全屏")
     }
 
     private func speedAndTracks(iconsOnly: Bool) -> some View {
