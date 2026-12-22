@@ -18,6 +18,9 @@ struct OSMFullScreenPlayerView: View {
     @State private var showStatsHUD = false
     @State private var showTrackSheet = false
     @State private var showEpisodeSheet = false
+    @State private var showDanmakuSheet = false
+    /// Tells why no danmaku appear, for a moment after they have been switched on.
+    @State private var explainsDanmaku = false
     @State private var isLongPressSpeedBoost = false
     @State private var seekFeedback: SeekFeedback?
     @State private var levelFeedback: LevelFeedback?
@@ -97,7 +100,7 @@ struct OSMFullScreenPlayerView: View {
             )
 
             // Danmaku Overlay Layer
-            OSMPlayerDanmakuLayer(session: session)
+            OSMPlayerDanmakuLayer(session: session, isSpeedBoosted: isLongPressSpeedBoost)
                 .ignoresSafeArea()
 
             // Gesture Capture Layer
@@ -135,7 +138,8 @@ struct OSMFullScreenPlayerView: View {
             }
 
             // Skip / Subtitle Translation Notice Toast
-            if let toast = session.skipToastMessage ?? session.subtitleTranslationNotice {
+            if let toast = session.skipToastMessage ?? session.subtitleTranslationNotice
+                ?? (explainsDanmaku ? session.danmaku.absence?.message : nil) {
                 VStack {
                     HStack(spacing: 6) {
                         if session.skipToastMessage == nil && session.isSubtitleTranslationActive {
@@ -197,6 +201,16 @@ struct OSMFullScreenPlayerView: View {
                 .environment(appState)
                 .presentationDetents([.medium, .large])
                 .presentationBackground(.ultraThinMaterial)
+        }
+        .sheet(isPresented: $showDanmakuSheet) {
+            OSMDanmakuSettingsSheet(danmaku: session.danmaku)
+                .presentationDetents([.medium, .large])
+                .presentationBackground(.ultraThinMaterial)
+        }
+        .task(id: explainsDanmaku) {
+            guard explainsDanmaku else { return }
+            try? await Task.sleep(for: .seconds(6))
+            explainsDanmaku = false
         }
         .task {
             playback.startIfNeeded()
@@ -428,14 +442,15 @@ struct OSMFullScreenPlayerView: View {
 
     private var danmakuToggleButton: some View {
         Button {
-            session.danmakuConfig.enabled.toggle()
+            session.danmaku.setEnabled(!session.danmaku.isEnabled)
+            explainsDanmaku = session.danmaku.isEnabled
         } label: {
             barIcon(
-                session.danmakuConfig.enabled ? "captions.bubble.fill" : "captions.bubble",
-                color: session.danmakuConfig.enabled ? appState.accentColor : .white
+                session.danmaku.isEnabled ? "captions.bubble.fill" : "captions.bubble",
+                color: session.danmaku.isEnabled ? appState.accentColor : .white
             )
         }
-        .accessibilityLabel(session.danmakuConfig.enabled ? "关闭弹幕" : "打开弹幕")
+        .accessibilityLabel(session.danmaku.isEnabled ? "关闭弹幕" : "打开弹幕")
     }
 
     private var moreMenu: some View {
@@ -455,6 +470,11 @@ struct OSMFullScreenPlayerView: View {
             }
             Toggle(isOn: Binding(get: { zoom.isFilling }, set: { zoom.setFilling($0) })) {
                 Label("画面填满屏幕", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            Button {
+                showDanmakuSheet = true
+            } label: {
+                Label("弹幕设置", systemImage: "captions.bubble")
             }
             Toggle(isOn: $showStatsHUD.animation()) {
                 Label("诊断信息", systemImage: "waveform.path.ecg")
@@ -787,7 +807,7 @@ struct OSMFullScreenPlayerView: View {
             if let container = session.activeSource?.container {
                 Text("封装容器：\(container.uppercased())")
             }
-            Text("弹幕数量：\(session.danmakuComments.count) 条")
+            Text("弹幕：已加载 \(session.danmaku.timeline.comments.count) 条")
             if session.isSubtitleTranslationActive {
                 let statusSuffix = session.subtitleTranslationComplete ? "（已完成）" : "（窗口实时翻译中）"
                 Text("实时字幕：\(session.subtitleTranslationLabel ?? "已开启") · \(session.subtitleTranslationCueCount) 条\(statusSuffix)")

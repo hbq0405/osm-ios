@@ -952,6 +952,66 @@ struct OSMCoreTests {
     }
 }
 
+@Suite("Danmaku")
+struct OSMDanmakuTests {
+    private func comments(_ times: Double...) -> [OSMDanmakuComment] {
+        times.map { OSMDanmakuComment(time: $0, text: "\($0)") }
+    }
+
+    @Test("Loads the window being played, then the next one shortly before it is needed")
+    func windows() {
+        var timeline = OSMDanmakuTimeline()
+        #expect(timeline.missingWindow(at: 130, duration: 300) == 120)
+        timeline.insert(comments(200, 125), windowStart: 120)
+        #expect(timeline.missingWindow(at: 199, duration: 300) == nil)
+        #expect(timeline.missingWindow(at: 201, duration: 300) == 240)
+        #expect(timeline.missingWindow(at: 201, duration: 240) == nil)
+        // Back at the start after a seek.
+        #expect(timeline.missingWindow(at: 0, duration: 300) == 0)
+        timeline.insert(comments(3), windowStart: 0)
+        timeline.insert(comments(4), windowStart: 0)
+        #expect(timeline.comments.map(\.time) == [3, 125, 200])
+    }
+
+    @Test("Hands out each comment once as time goes on")
+    func due() {
+        var timeline = OSMDanmakuTimeline()
+        timeline.insert(comments(0, 1, 1, 2.5), windowStart: 0)
+        #expect(timeline.comments(after: -8, through: 0).map(\.time) == [0])
+        #expect(timeline.comments(after: 0, through: 1).count == 2)
+        #expect(timeline.comments(after: 1, through: 2.4).isEmpty)
+        #expect(timeline.comments(after: 2.4, through: 9).count == 1)
+        #expect(timeline.comments(after: 5, through: 1).isEmpty)
+    }
+
+    @Test("Density keeps a stable share")
+    func density() {
+        let all = (0..<2000).map { OSMDanmakuComment(time: Double($0) / 7, text: "弹幕 \($0)") }
+        let half = all.filter { $0.isShown(density: 0.5) }
+        #expect((900...1100).contains(half.count))
+        #expect(half == all.filter { $0.isShown(density: 0.5) })
+        #expect(all.filter { $0.isShown(density: 0.3) }.allSatisfy { $0.isShown(density: 0.5) })
+        #expect(all.allSatisfy { $0.isShown(density: 1) })
+    }
+
+    @Test("Settings and the unsynced switch are kept per account")
+    func storage() async {
+        let suiteName = "osm.tests.danmaku.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let store = OSMPlaybackPreferencesStore(suiteName: suiteName)
+        let alice = OSMPreferenceScope(key: "alice")
+        var settings = OSMDanmakuSettings()
+        settings.speed = 2
+        #expect(settings.displayTime == 4)
+        await store.setDanmakuSettings(settings, scope: alice)
+        await store.setDanmakuSwitch(OSMDanmakuSwitch(isOn: true, isSynced: false), scope: alice)
+        #expect(await store.danmakuSettings(scope: alice) == settings)
+        #expect(await store.danmakuSwitch(scope: alice) == OSMDanmakuSwitch(isOn: true, isSynced: false))
+        #expect(await store.danmakuSettings() == OSMDanmakuSettings())
+        #expect(await store.danmakuSwitch() == OSMDanmakuSwitch(isOn: false, isSynced: true))
+    }
+}
+
 /// Serialized with nothing else touching `MockAPIURLProtocol`, so its shared handler stays deterministic.
 @Suite("OSMAPIClient Browsing Endpoints", .serialized)
 struct OSMAPIClientBrowsingTests {
@@ -1000,6 +1060,35 @@ struct OSMAPIClientBrowsingTests {
         #expect(try await client.fetchNextEpisode(itemId: "item-46") == nil)
         MockAPIURLProtocol.respond(503, "")
         await #expect(throws: OSMAPIError.self) { _ = try await client.fetchNextEpisode(itemId: "item-46") }
+    }
+
+    @Test("Danmaku asks for one window as the device's own choice and reads milliseconds")
+    func danmaku() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"enabled":true,"status":"ready","start":120000,"end":240000,"comments":[{"time":121500,"mode":5,"color":255,"text":"你好"}]}"#)
+        let response = try await client.fetchDanmaku(itemId: "item-1", playSessionId: "ps-1", start: 120)
+        #expect(response.status == .ready)
+        #expect(response.comments == [OSMDanmakuComment(time: 121.5, mode: 5, color: 255, text: "你好")])
+        let request = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(request.url?.path == "/api/tv/Items/item-1/Danmaku")
+        #expect(request.url?.query == "start=120000&session=ps-1&local=true")
+
+        MockAPIURLProtocol.respond(200, #"{"enabled":false,"comments":[],"status":"disabled"}"#)
+        #expect(try await client.fetchDanmaku(itemId: "item-1", playSessionId: "", start: 0).status == .disabled)
+        MockAPIURLProtocol.respond(200, #"{"enabled":true,"comments":[],"status":"something new"}"#)
+        #expect(try await client.fetchDanmaku(itemId: "item-1", playSessionId: "", start: 0).status == .unavailable)
+    }
+
+    @Test("The danmaku switch is the only thing sent to the server")
+    func danmakuPreference() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"enabled":true,"state":{"Enabled":true,"Available":true,"PreferenceEnabled":true,"Style":{"rows":8}}}"#)
+        #expect(try await client.fetchDanmakuPreference().enabled)
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Users/Me/Danmaku")
+
+        MockAPIURLProtocol.respond(200, #"{"enabled":false}"#)
+        try await client.setDanmakuEnabled(false)
+        #expect(MockAPIURLProtocol.lastRequest?.httpMethod == "POST")
     }
 
     @Test("PreviewThumbnails picks the nearest frame, accepts 204 and keeps the token out of the cache key")

@@ -26,6 +26,11 @@ This project integrates the following third-party Swift Package Manager dependen
    - Copyright: Copyright (c) 2015-2026 Alexander Grebenyuk
    - License: **MIT License**
 
+6. **DanmakuKit** (`1.6.0`, revision `ea0f2b6235f97f2747e7ccfb002455e89354c25f`)
+   - Source: `https://github.com/qyz777/DanmakuKit`
+   - Copyright: Copyright (c) 2020 qyz777
+   - License: **MIT License**
+
 ---
 
 ### Distribution & Corresponding Source Note

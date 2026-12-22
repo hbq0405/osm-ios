@@ -675,13 +675,23 @@ public actor OSMAPIClient {
         }
     }
 
-    public func fetchDanmaku(itemId: String, playSessionId: String? = nil) async throws -> OSMDanmakuResponse {
+    /// The comments of the two minutes from `start` on. Asked for as this device's own choice, whatever the user's switch
+    /// on the server says, which may not have been reached.
+    public func fetchDanmaku(itemId: String, playSessionId: String, start: TimeInterval) async throws -> OSMDanmakuResponse {
         let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
-        var query: [URLQueryItem] = []
-        if let playSessionId, !playSessionId.isEmpty {
-            query.append(URLQueryItem(name: "PlaySessionId", value: playSessionId))
-        }
-        return try await request(method: "GET", path: "/api/tv/Items/\(encoded)/Danmaku", query: query)
+        return try await request(method: "GET", path: "/api/tv/Items/\(encoded)/Danmaku", query: [
+            URLQueryItem(name: "start", value: String(Int(start * 1000))),
+            URLQueryItem(name: "session", value: String(playSessionId.prefix(100))),
+            URLQueryItem(name: "local", value: "true")
+        ])
+    }
+
+    public func fetchDanmakuPreference() async throws -> OSMDanmakuPreference {
+        try await request(method: "GET", path: "/api/tv/Users/Me/Danmaku")
+    }
+
+    public func setDanmakuEnabled(_ enabled: Bool) async throws {
+        try await requestNoContent(method: "POST", path: "/api/tv/Users/Me/Danmaku", body: ["enabled": enabled])
     }
 
     public func requestSubtitleTranslation(

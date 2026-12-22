@@ -200,14 +200,18 @@ struct OSMPlayerSubtitleLayer: View {
 
 struct OSMPlayerDanmakuLayer: View {
     let session: OSMPlayerSession
+    let isSpeedBoosted: Bool
 
     var body: some View {
-        OSMDanmakuOverlayView(
-            comments: session.danmakuComments,
-            currentTime: session.currentTime,
-            isPaused: !session.status.isPlaying,
-            config: session.danmakuConfig
-        )
+        if session.danmaku.isEnabled {
+            OSMDanmakuOverlay(
+                danmaku: session.danmaku,
+                time: session.currentTime,
+                duration: session.duration,
+                isPlaying: session.status.isPlaying,
+                rate: isSpeedBoosted ? 2 : session.playbackRate
+            )
+        }
     }
 }
 

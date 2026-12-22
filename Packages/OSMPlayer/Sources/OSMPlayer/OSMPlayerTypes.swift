@@ -161,7 +161,9 @@ public protocol OSMPlaybackSessionAPI: Sendable {
     func fetchSeasons(seriesId: String) async throws -> [OSMMediaItem]
     func fetchEpisodes(seriesId: String, seasonId: String?, startIndex: Int, limit: Int) async throws -> OSMItemsPage<OSMMediaItem>
     func fetchPreviewThumbnails(itemId: String, mediaSourceId: String) async throws -> OSMPreviewThumbnails?
-    func fetchDanmaku(itemId: String, playSessionId: String?) async throws -> OSMDanmakuResponse
+    func fetchDanmaku(itemId: String, playSessionId: String, start: TimeInterval) async throws -> OSMDanmakuResponse
+    func fetchDanmakuPreference() async throws -> OSMDanmakuPreference
+    func setDanmakuEnabled(_ enabled: Bool) async throws
     func reportPlaybackStarted(_ payload: OSMPlaybackReportPayload) async
     func reportPlaybackProgress(_ payload: OSMPlaybackReportPayload) async
     func reportPlaybackStopped(_ payload: OSMPlaybackReportPayload) async

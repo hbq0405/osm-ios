@@ -40,6 +40,7 @@ public struct OSMPreferenceScope: Sendable, Hashable, Codable {
 /// - `etkn-tv`-style per-series-season **audio track ordinal lock** (remembers "Nth audio track"
 ///   per season across episodes and restarts without trusting inconsistent language tags/indices)
 /// - Playback speed, subtitle size, and the subtitle picked per series (or movie)
+/// - Danmaku switch and looks
 /// - Per-library sort memory
 /// - Per-account search history
 public actor OSMPlaybackPreferencesStore {
@@ -49,6 +50,8 @@ public actor OSMPlaybackPreferencesStore {
     private let playbackRateKey = "osm.ios.pref.playbackRate.v1"
     private let subtitleScaleKey = "osm.ios.pref.subtitleScale.v1"
     private let subtitleChoiceMapKey = "osm.ios.pref.subtitleChoice.v1"
+    private let danmakuSettingsKey = "osm.ios.pref.danmakuSettings.v1"
+    private let danmakuSwitchKey = "osm.ios.pref.danmakuSwitch.v1"
     private let librarySortMapKey = "osm.ios.pref.librarySort.v1"
     private let searchHistoryKey = "osm.ios.pref.searchHistory.v1"
 
@@ -109,6 +112,24 @@ public actor OSMPlaybackPreferencesStore {
     private func subtitleChoices(scope: OSMPreferenceScope) -> [String: OSMSubtitleChoice] {
         defaults.data(forKey: storageKey(subtitleChoiceMapKey, scope: scope))
             .flatMap { try? JSONDecoder().decode([String: OSMSubtitleChoice].self, from: $0) } ?? [:]
+    }
+
+    // MARK: - Danmaku
+
+    public func danmakuSettings(scope: OSMPreferenceScope = .global) -> OSMDanmakuSettings {
+        loadCodable(forKey: storageKey(danmakuSettingsKey, scope: scope)) ?? OSMDanmakuSettings()
+    }
+
+    public func setDanmakuSettings(_ settings: OSMDanmakuSettings, scope: OSMPreferenceScope = .global) {
+        saveCodable(settings, forKey: storageKey(danmakuSettingsKey, scope: scope))
+    }
+
+    public func danmakuSwitch(scope: OSMPreferenceScope = .global) -> OSMDanmakuSwitch {
+        loadCodable(forKey: storageKey(danmakuSwitchKey, scope: scope)) ?? OSMDanmakuSwitch()
+    }
+
+    public func setDanmakuSwitch(_ value: OSMDanmakuSwitch, scope: OSMPreferenceScope = .global) {
+        saveCodable(value, forKey: storageKey(danmakuSwitchKey, scope: scope))
     }
 
     // MARK: - Per-Season Audio Track Ordinal Lock (from `etkn-tv`)
@@ -235,6 +256,10 @@ public actor OSMPlaybackPreferencesStore {
             return [:]
         }
         return decoded
+    }
+
+    private func loadCodable<T: Decodable>(forKey key: String) -> T? {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
     }
 
     private func saveCodable<T: Encodable>(_ value: T, forKey key: String) {

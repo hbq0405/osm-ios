@@ -67,8 +67,7 @@ public final class OSMPlayerSession {
     public private(set) var playsAfterRestore = false
 
     public private(set) var airPlayPicture: OSMAirPlayPicture = .followsSound
-    public private(set) var danmakuComments: [OSMDanmakuComment] = []
-    public var danmakuConfig = OSMDanmakuConfig()
+    public let danmaku = OSMDanmaku()
     public private(set) var skipMode: OSMSkipMode = .showButton
     public private(set) var subtitleScale: Double = 1.0
     public var subtitleOffsetSeconds: TimeInterval = 0
@@ -129,7 +128,6 @@ public final class OSMPlayerSession {
     private var pendingReports = 0
     private var activeReportContext: ActiveReportContext?
     private var loadGeneration: UInt64 = 0
-    private var danmakuTask: Task<Void, Never>?
     private var lastProgressReportDate: Date = .distantPast
     private var autoSkippedKeys: Set<String> = []
 
@@ -208,6 +206,7 @@ public final class OSMPlayerSession {
         startFromBeginning: Bool = false
     ) {
         environment = Environment(api: api, prefs: prefs, scope: preferenceScope)
+        Task { await danmaku.prepare(api: api, prefs: prefs, scope: preferenceScope) }
         launch(item, sourceId: preferredSourceId, startPosition: startFromBeginning ? 0 : nil)
     }
 
@@ -269,7 +268,7 @@ public final class OSMPlayerSession {
         self.status = .loading
         self.diagnostics = OSMPlayerDiagnostics()
         self.autoSkippedKeys = []
-        self.danmakuComments = []
+        danmaku.end()
         self.subtitleCues = []
         self.subtitleOffsetSeconds = 0
         self.activeSkipRegion = nil
@@ -407,18 +406,7 @@ public final class OSMPlayerSession {
                 )
             }
 
-            // Fetch danmaku in background gated by the same load generation
-            self.danmakuTask?.cancel()
-            let danmakuItemId = item.id
-            let danmakuSessionId = playbackInfo.playSessionId
-            self.danmakuTask = Task { [weak self] in
-                guard let resp = try? await api.fetchDanmaku(itemId: danmakuItemId, playSessionId: danmakuSessionId),
-                      !Task.isCancelled else { return }
-                await MainActor.run {
-                    guard let self, self.loadGeneration == gen, !Task.isCancelled else { return }
-                    self.danmakuComments = resp.comments
-                }
-            }
+            danmaku.begin(itemId: item.id, playSessionId: playbackInfo.playSessionId)
 
             backendLoadGeneration = gen
             try await backend.load(request)
@@ -888,10 +876,8 @@ public final class OSMPlayerSession {
     private func consumeActiveSessionAndStop(
         completed: Bool, forNextItem: Bool
     ) -> (api: any OSMPlaybackSessionAPI, payload: OSMPlaybackReportPayload)? {
-        // Invalidate any in-flight open/danmaku work before touching state.
+        // Invalidate any in-flight open work before touching state.
         loadGeneration &+= 1
-        danmakuTask?.cancel()
-        danmakuTask = nil
 
         let consumed = activeReportContext
         activeReportContext = nil
@@ -919,7 +905,7 @@ public final class OSMPlayerSession {
         playSessionId = ""
         currentTime = 0
         duration = 0
-        danmakuComments = []
+        danmaku.end()
         autoSkippedKeys = []
 
         guard let consumed, consumed.hasReportedStart, !consumed.playSessionId.isEmpty else {

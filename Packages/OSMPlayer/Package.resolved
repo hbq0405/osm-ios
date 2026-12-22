@@ -1,5 +1,5 @@
 {
-  "originHash" : "209c0462983a8b428dddf4a8114bbc7bc25f654097aa43fcbc108dd18491ec73",
+  "originHash" : "995a3c52ede6b2541ad00b57b07842564882ec46c008a200e211b3f8f79ceed6",
   "pins" : [
     {
       "identity" : "aetherengine",
@@ -8,6 +8,15 @@
       "state" : {
         "revision" : "da31ca6ab0286ae2363c6a53b728f7379e81bd76",
         "version" : "7.84.0"
+      }
+    },
+    {
+      "identity" : "danmakukit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/qyz777/DanmakuKit",
+      "state" : {
+        "revision" : "ea0f2b6235f97f2747e7ccfb002455e89354c25f",
+        "version" : "1.6.0"
       }
     },
     {
