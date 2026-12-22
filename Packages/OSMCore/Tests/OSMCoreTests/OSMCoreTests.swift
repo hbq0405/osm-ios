@@ -1134,6 +1134,39 @@ struct OSMAPIClientBrowsingTests {
         #expect(MockAPIURLProtocol.lastRequest?.url?.query == "ParentId=library-1")
     }
 
+    @Test("Person page decodes the biography and pages through the works")
+    func personPage() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"Name":"演员甲","OriginalTitle":"","Overview":"简介","ServerId":"s","Id":"person-7","Type":"Person","PersonType":"Actor","ProviderIds":{"Tmdb":"1"},"UserData":{"Played":false},"ImageTags":{"Primary":"2-7-a"},"PrimaryImageTag":"2-7-a"}"#)
+        let person = try await client.fetchPerson(personId: "person-7")
+        #expect(person.name == "演员甲" && person.overview == "简介" && !person.isPlayable)
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Persons/person-7")
+
+        MockAPIURLProtocol.respond(200, #"{"Items":[{"Id":"item-1","Name":"片","Type":"Movie"}],"TotalRecordCount":50,"StartIndex":42}"#)
+        let page = try await client.fetchPersonItems(personId: "person-7", includeItemTypes: "Movie,Series", startIndex: 42)
+        #expect(page.items.map(\.id) == ["item-1"] && page.totalRecordCount == 50)
+        let url = try #require(MockAPIURLProtocol.lastRequest?.url)
+        #expect(url.path == "/api/tv/Persons/person-7/Items")
+        #expect(url.query == "IncludeItemTypes=Movie,Series&StartIndex=42&Limit=42")
+
+        MockAPIURLProtocol.respond(404, #"{"detail":"人物不存在"}"#)
+        await #expect(throws: OSMAPIError.httpError(statusCode: 404, message: "人物不存在")) {
+            _ = try await client.fetchPerson(personId: "person-8")
+        }
+    }
+
+    @Test("Portraits need both a person id and an image tag")
+    func personPortrait() throws {
+        func url(_ json: String) throws -> URL? {
+            let person = try JSONDecoder().decode(OSMPersonCredit.self, from: Data(json.utf8))
+            return OSMPlaybackAddressResolver.personImageURL(serverBaseURL: "http://nas:8096", token: "tok", person: person, maxWidth: 200)
+        }
+        let portrait = try #require(try url(#"{"Name":"甲","Id":"person-7","PrimaryImageTag":"2-7-a"}"#))
+        #expect(portrait.absoluteString == "http://nas:8096/api/tv/Items/person-7/Images/Primary?tag=2-7-a&maxWidth=200&quality=90&X-Emby-Token=tok")
+        #expect(try url(#"{"Name":"甲","Id":"person-7","PrimaryImageTag":null}"#) == nil)
+        #expect(try url(#"{"Name":"甲","PrimaryImageTag":"2-7-a"}"#) == nil)
+    }
+
     @Test("NextEpisode decodes the following episode and an empty result after the last one")
     func nextEpisode() async throws {
         let client = makeClient()

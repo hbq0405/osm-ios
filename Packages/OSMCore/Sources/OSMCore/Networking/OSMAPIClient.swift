@@ -591,6 +591,31 @@ public actor OSMAPIClient {
         )
     }
 
+    /// The person as an item: name, portrait and biography (`overview`).
+    public func fetchPerson(personId: String) async throws -> OSMMediaItem {
+        let encoded = personId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? personId
+        return try await request(method: "GET", path: "/api/tv/Persons/\(encoded)")
+    }
+
+    /// Works of a person in the visible libraries, in the order they were added; the server offers no other.
+    public func fetchPersonItems(
+        personId: String,
+        includeItemTypes: String,
+        startIndex: Int = 0,
+        limit: Int = 42
+    ) async throws -> OSMItemsPage<OSMMediaItem> {
+        let encoded = personId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? personId
+        return try await request(
+            method: "GET",
+            path: "/api/tv/Persons/\(encoded)/Items",
+            query: [
+                URLQueryItem(name: "IncludeItemTypes", value: includeItemTypes),
+                URLQueryItem(name: "StartIndex", value: String(startIndex)),
+                URLQueryItem(name: "Limit", value: String(limit))
+            ]
+        )
+    }
+
     public func fetchSeasons(seriesId: String) async throws -> [OSMMediaItem] {
         let encoded = seriesId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? seriesId
         let page: OSMItemsPage<OSMMediaItem> = try await request(

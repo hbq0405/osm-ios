@@ -130,6 +130,28 @@ public enum OSMPlaybackAddressResolver {
         return finalURL
     }
 
+    /// Portrait of a cast or crew member; `nil` when the server has none.
+    public static func personImageURL(serverBaseURL: String, token: String, person: OSMPersonCredit, maxWidth: Int) -> URL? {
+        guard let id = person.rawId, !id.isEmpty, let tag = person.primaryImageTag, !tag.isEmpty else { return nil }
+        let base = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        return taggedImageURL(base: base, token: token, itemId: id, type: "Primary", tag: tag, maxWidth: maxWidth)
+    }
+
+    private static func taggedImageURL(base: String, token: String, itemId: String, type: String, tag: String, maxWidth: Int) -> URL? {
+        let encodedId = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        var comps = URLComponents(string: "\(base)/api/tv/Items/\(encodedId)/Images/\(type)")
+        var query: [URLQueryItem] = [
+            URLQueryItem(name: "tag", value: tag),
+            URLQueryItem(name: "maxWidth", value: String(maxWidth)),
+            URLQueryItem(name: "quality", value: "90")
+        ]
+        if !token.isEmpty {
+            query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+        }
+        comps?.queryItems = query
+        return comps?.url
+    }
+
     public static func imageURL(
         serverBaseURL: String,
         token: String,
@@ -167,18 +189,7 @@ public enum OSMPlaybackAddressResolver {
         }
 
         if let tag, !tag.isEmpty {
-            let encodedId = targetId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetId
-            var comps = URLComponents(string: "\(base)/api/tv/Items/\(encodedId)/Images/\(type)")
-            var query: [URLQueryItem] = [
-                URLQueryItem(name: "tag", value: tag),
-                URLQueryItem(name: "maxWidth", value: String(maxWidth)),
-                URLQueryItem(name: "quality", value: "90")
-            ]
-            if !token.isEmpty {
-                query.append(URLQueryItem(name: "X-Emby-Token", value: token))
-            }
-            comps?.queryItems = query
-            return comps?.url
+            return taggedImageURL(base: base, token: token, itemId: targetId, type: type, tag: tag, maxWidth: maxWidth)
         }
 
         // Emby/OSM Photo items may omit `ImageTags["Primary"]` while still serving `/Images/Primary`.
