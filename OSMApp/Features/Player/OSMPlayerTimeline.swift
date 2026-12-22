@@ -184,17 +184,24 @@ struct OSMPlayerSubtitleLayer: View {
     let session: OSMPlayerSession
     let zoom: OSMVideoZoom
     let bottomPadding: CGFloat
+    let coveredBottom: CGFloat
 
     var body: some View {
-        OSMSubtitleOverlayView(
-            cues: session.displayedSubtitleCues,
-            currentTime: session.currentTime,
-            offsetSeconds: session.subtitleOffsetSeconds,
-            scale: session.subtitleScale,
-            bottomPadding: bottomPadding,
-            videoSize: session.videoPresentationSize,
-            pictureRect: zoom.pictureRect
-        )
+        if let script = session.originalSubtitleStyle {
+            OSMASSOverlay(session: session, script: script, pictureRect: zoom.pictureRect, coveredBottom: coveredBottom)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        } else {
+            OSMSubtitleOverlayView(
+                cues: session.displayedSubtitleCues,
+                currentTime: session.currentTime,
+                offsetSeconds: session.subtitleOffsetSeconds,
+                scale: session.subtitleScale,
+                bottomPadding: bottomPadding,
+                videoSize: session.videoPresentationSize,
+                pictureRect: zoom.pictureRect
+            )
+        }
     }
 }
 

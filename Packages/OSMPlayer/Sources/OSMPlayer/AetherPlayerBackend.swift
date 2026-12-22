@@ -26,6 +26,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     public var onDiagnosticsChange: ((OSMPlayerDiagnostics) -> Void)?
     public var onTracksChange: (([OSMPlayerTrack], Int?, [OSMPlayerTrack], Int?) -> Void)?
     public var onSubtitleCuesChange: (([OSMRenderedSubtitleCue]) -> Void)?
+    public var onASSScriptChange: ((OSMASSScript?) -> Void)?
     public var onVideoSizeChange: ((CGSize) -> Void)?
     public var onAirPlayPictureChange: ((OSMAirPlayPicture) -> Void)?
     public var restoresInBackground = false
@@ -40,6 +41,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     private var departures = 0
     private var loadedRequest: OSMPlaybackLoadRequest?
     private var activeTracks: (audio: Int?, subtitle: Int?)
+    private var assScript: OSMASSScript?
 
     /// While the video is released in the background and rebuilt afterwards the engine publishes empty tracks, a zero
     /// clock and passing states. None of that is playback the session should follow.
@@ -139,6 +141,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] cues in
                 guard let self else { return }
+                let isASS = (self.holdsEngineState ? self.assScript?.header : self.activeASSHeader) != nil
                 let mapped: [OSMRenderedSubtitleCue] = cues.compactMap { cue -> OSMRenderedSubtitleCue? in
                     switch cue.body {
                     case .text(let value):
@@ -146,7 +149,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
                             id: "\(cue.id)",
                             startTime: cue.startTime,
                             endTime: cue.endTime,
-                            content: .text(value)
+                            content: isASS ? .ass(value) : .text(value)
                         )
                     case .richText(let runs):
                         let joined = runs.map(\.text).joined()
@@ -173,6 +176,19 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
                 self.onSubtitleCuesChange?(mapped)
             }
             .store(in: &cancellables)
+
+        Publishers.CombineLatest4(
+            engine.$subtitleTracks,
+            engine.$activeSubtitleTrackIndex,
+            engine.$sidecarASSHeader,
+            engine.$fontAttachments
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            guard let self, !self.holdsEngineState else { return }
+            self.publishASSScript()
+        }
+        .store(in: &cancellables)
 
         Publishers.CombineLatest3(
             engine.$sourceVideoWidth,
@@ -214,6 +230,26 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         }
         activeTracks = (activeAudio, activeSub)
         onTracksChange?(audioList, activeAudio, subList, activeSub)
+    }
+
+    private var activeASSHeader: String? {
+        guard let id = engine.activeSubtitleTrackIndex else { return nil }
+        if id >= Self.externalSubtitleTrackIDBase { return engine.sidecarASSHeader }
+        guard let track = engine.subtitleTracks.first(where: { $0.id == id }), ["ass", "ssa"].contains(track.codec) else { return nil }
+        return track.assHeader ?? ""
+    }
+
+    private func publishASSScript() {
+        let header = activeASSHeader
+        let fonts = header == nil ? [] : engine.fontAttachments
+        let trackId = engine.activeSubtitleTrackIndex ?? -1
+        if let assScript, assScript.header == header, assScript.trackId == trackId, assScript.fonts.count == fonts.count { return }
+        guard assScript != nil || header != nil else { return }
+        assScript = header.map { OSMASSScript(trackId: trackId, header: $0, fonts: fonts) }
+        // The engine draws subtitles into the Picture in Picture window of a video decoded in software, and would show
+        // the tags of an ASS line as they are. So late that they never come up is the only way to leave them out.
+        engine.setSoftwareSubtitleDelay(header == nil ? 0 : 1e7)
+        onASSScriptChange?(assScript)
     }
 
     private static func status(for state: PlaybackState) -> OSMPlaybackStatus {
@@ -277,6 +313,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         currentDuration = engine.duration
         onTimeChange?(currentTimeValue, currentDuration)
         publishTracks(engine.audioTracks, engine.activeAudioTrackIndex, engine.subtitleTracks, engine.activeSubtitleTrackIndex)
+        publishASSScript()
         onStatusChange?(Self.status(for: engine.state))
     }
 
@@ -322,6 +359,9 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         currentTimeValue = request.startPosition
         currentDuration = 0
         loadedRequest = request
+        // The next episode often has the same styles, but never the same lines.
+        assScript = nil
+        onASSScriptChange?(nil)
 
         try await open(request)
         // The speed belongs to the loaded item: the engine falls back to 1x on every new load.
@@ -335,6 +375,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         options.httpHeaders = request.httpHeaders
         // The app's own subtitles reach neither the Picture in Picture window nor an AirPlay receiver.
         options.prepareNativeSubtitles = true
+        options.preserveASSMarkup = true
         options.transcodesVideoForAirPlayReceiver = true
         if !request.suppressNativeSubtitles, let subId = request.initialSubtitleTrackId, subId >= 0 {
             options.initialSubtitleTrackID = subId

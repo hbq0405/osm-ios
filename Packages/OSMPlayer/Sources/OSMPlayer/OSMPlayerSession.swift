@@ -35,6 +35,8 @@ public final class OSMPlayerSession {
     public private(set) var subtitleTracks: [OSMPlayerTrack] = []
     public private(set) var activeSubtitleTrackId: Int?
     public private(set) var subtitleCues: [OSMRenderedSubtitleCue] = []
+    /// Set while an ASS subtitle track is running.
+    public private(set) var assScript: OSMASSScript?
     public private(set) var videoPresentationSize: CGSize = .zero
 
     public private(set) var subtitleTranslationPlan: OSMSubtitleTranslationPlan?
@@ -48,6 +50,11 @@ public final class OSMPlayerSession {
 
     public var displayedSubtitleCues: [OSMRenderedSubtitleCue] {
         isSubtitleTranslationActive ? translatedSubtitleCues : subtitleCues
+    }
+
+    /// The script to draw the subtitles with, or `nil` when they are to be shown as plain text.
+    public var originalSubtitleStyle: OSMASSScript? {
+        usesOriginalSubtitleStyle && !isSubtitleTranslationActive ? assScript : nil
     }
 
     public private(set) var chapterLayout = OSMChapterLayout(intro: nil, commercials: [], tail: nil)
@@ -70,6 +77,7 @@ public final class OSMPlayerSession {
     public let danmaku = OSMDanmaku()
     public private(set) var skipMode: OSMSkipMode = .showButton
     public private(set) var subtitleScale: Double = 1.0
+    public private(set) var usesOriginalSubtitleStyle = true
     public var subtitleOffsetSeconds: TimeInterval = 0
     /// Called after a `Stopped` report has been delivered, i.e. once the server knows the final position.
     public var onStopReported: (@MainActor () -> Void)?
@@ -186,6 +194,9 @@ public final class OSMPlayerSession {
         backend?.onSubtitleCuesChange = { [weak self] cues in
             self?.subtitleCues = cues
         }
+        backend?.onASSScriptChange = { [weak self] script in
+            self?.assScript = script
+        }
         backend?.onVideoSizeChange = { [weak self] size in
             guard let self, size.width > 0, size.height > 0 else { return }
             self.videoPresentationSize = size
@@ -290,6 +301,7 @@ public final class OSMPlayerSession {
         self.skipMode = resolvedSkipMode
         self.playbackRate = await prefs.playbackRate(scope: preferenceScope)
         self.subtitleScale = await prefs.subtitleScale(scope: preferenceScope)
+        self.usesOriginalSubtitleStyle = await prefs.usesOriginalSubtitleStyle(scope: preferenceScope)
         let subtitleChoice = await prefs.subtitleChoice(titleId: item.seriesId ?? item.id, scope: preferenceScope)
         guard self.loadGeneration == gen, !Task.isCancelled else { return }
         if !isSameItem || nextEpisode.episode == nil {
@@ -816,6 +828,13 @@ public final class OSMPlayerSession {
         if let environment {
             let scale = subtitleScale
             Task { await environment.prefs.setSubtitleScale(scale, scope: environment.scope) }
+        }
+    }
+
+    public func setUsesOriginalSubtitleStyle(_ usesOriginal: Bool) {
+        usesOriginalSubtitleStyle = usesOriginal
+        if let environment {
+            Task { await environment.prefs.setUsesOriginalSubtitleStyle(usesOriginal, scope: environment.scope) }
         }
     }
 

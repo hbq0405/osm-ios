@@ -13,6 +13,7 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
 - **OSM 专属播控能力**：
   - 片头 / 广告贴片 / 下集预告 / 片尾彩色进度区间与一键/自动跳过
   - 弹幕（DanmakuKit，锁定 `1.6.0`）：字号、透明度、密度、显示区域与速度可调，开关与服务端同步
+  - ASS/SSA 特效字幕（libass，经 swift-ass-renderer `1.3.3`）：内嵌与外挂均按原始字体、颜色、位置和特效显示，内置思源黑体补缺字，可关闭
   - 字幕时间偏移与字号调节、长按 2× 倍速
   - 画中画（切后台自动进入，换集不关窗）、锁屏与控制中心控制、AirPlay 投屏
   - 实时解码诊断 HUD（未检出前显示「待检测」，如实区分硬解 / 软解）
@@ -53,7 +54,7 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
 ## 本地构建与测试
 
 ### 环境要求
-- **编译工具链**：macOS + **Xcode 16.3+**（Swift 6.1+ 工具链，因 `AetherEngine 7.84.0` 要求 `swift-tools-version: 6.1`；本仓库已通过 **Xcode 27.3** 与 **XcodeGen 2.49.1** 验证）
+- **编译工具链**：macOS + **Xcode 26.0+**（Swift 6.2+ 工具链，因 `swift-ass-renderer 1.3.3` 要求 `swift-tools-version: 6.2`；本仓库已通过 **Xcode 27.3** 与 **XcodeGen 2.49.1** 验证）
 - **运行部署目标**：iOS / iPadOS **17.4+**（与编译所需 Xcode 版本独立）
 - **工程生成工具**：[XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
 - **ATS 说明**：为兼容自建局域网/公网 IP 的 HTTP 媒体服务与部分第三方直链，工程保留了 `NSAllowsArbitraryLoads`，由客户端协议层默认 HTTPS 与严格重定向校验保障登录与接口凭证安全。

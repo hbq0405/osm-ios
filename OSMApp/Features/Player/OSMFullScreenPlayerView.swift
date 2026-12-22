@@ -66,8 +66,9 @@ struct OSMFullScreenPlayerView: View {
     private var bottomBarHeight: CGFloat { isCompactWidth ? 173 : 109 }
     /// Distance of text subtitles from the bottom of the screen. While dragging in a wide window they take the place of the
     /// hidden buttons below the progress bar, because the preview is above it.
-    private var subtitleBottom: CGFloat {
-        guard showsBottomBar, isCompactWidth || !scrub.isActive else { return 24 }
+    private var subtitleBottom: CGFloat { max(24, coveredBottom) }
+    private var coveredBottom: CGFloat {
+        guard showsBottomBar, isCompactWidth || !scrub.isActive else { return 0 }
         return bottomBarHeight + bottomInset
     }
     /// Distance of the skip button or the up-next card from the safe area, clear of text subtitles.
@@ -96,7 +97,7 @@ struct OSMFullScreenPlayerView: View {
 
             // Subtitle Overlay Layer (embedded/external text, PGS bitmap, and live subtitle translation)
             OSMPlayerSubtitleLayer(
-                session: session, zoom: zoom, bottomPadding: subtitleBottom
+                session: session, zoom: zoom, bottomPadding: subtitleBottom, coveredBottom: coveredBottom
             )
 
             // Danmaku Overlay Layer
@@ -895,6 +896,18 @@ struct OSMFullScreenPlayerView: View {
                                 }
                             }
                         }
+                    }
+                }
+
+                if session.assScript != nil, !session.isSubtitleTranslationActive {
+                    Section {
+                        Toggle("使用原始样式", isOn: Binding(
+                            get: { session.usesOriginalSubtitleStyle },
+                            set: { session.setUsesOriginalSubtitleStyle($0) }
+                        ))
+                        .tint(appState.accentColor)
+                    } footer: {
+                        Text("按字幕自带的字体、颜色、位置和特效显示，字幕大小设置不起作用。")
                     }
                 }
 

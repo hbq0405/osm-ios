@@ -31,9 +31,31 @@ This project integrates the following third-party Swift Package Manager dependen
    - Copyright: Copyright (c) 2020 qyz777
    - License: **MIT License**
 
+7. **swift-ass-renderer** (`1.3.3`, revision `3f1fb6feb236e7f7f584e94c649db02283de7487`)
+   - Source: `https://github.com/mihai8804858/swift-ass-renderer`
+   - Copyright: Copyright (c) 2024 Mihai Șeremet
+   - License: **MIT License**
+   - Its dependencies `combine-schedulers` (`1.2.2`), `swift-concurrency-extras` (`1.4.3`) and `swift-issue-reporting` (`2.1.2`): Copyright (c) Point-Free, Inc., **MIT License**
+
+8. **swift-libass** (`1.5.0`, revision `59ebafb826f1909c018bc1df10e16af3dc3ea1b7`)
+   - Source: `https://github.com/mihai8804858/swift-libass`
+   - Packaging Copyright: Copyright (c) 2024 Mihai Șeremet (**MIT License**)
+   - Prebuilt libraries, linked **statically** into the app; build scripts are in the repository above:
+     - **libass** `0.17.3`, `https://github.com/libass/libass`: **ISC License**
+     - **FreeType** `2.13.2`, `https://freetype.org`: **FreeType License (FTL)**. Portions of this software are copyright (c) The FreeType Project. All rights reserved.
+     - **HarfBuzz** `8.5.0`, `https://github.com/harfbuzz/harfbuzz`: **Old MIT License**
+     - **FriBidi** `1.0.14`, `https://github.com/fribidi/fribidi`: **GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)**
+     - **Fontconfig** `2.15.0`, `https://gitlab.freedesktop.org/fontconfig/fontconfig`: **MIT-style license**
+     - **libpng** `1.6.43`, `http://www.libpng.org/pub/png/libpng.html`: **PNG Reference Library License v2**
+
+9. **Noto Sans SC Regular** (`Sans2.004`, bundled as `NotoSansSC-Regular.otf`)
+   - Source: `https://github.com/notofonts/noto-cjk`
+   - Copyright: © 2014-2021 Adobe (http://www.adobe.com/)
+   - License: **SIL Open Font License 1.1**, full text bundled as `NotoSansSC-LICENSE.txt`
+
 ---
 
 ### Distribution & Corresponding Source Note
-When distributing binary builds (`.ipa` / TestFlight / App Store), include this notice together with the applicable license texts and corresponding source references for LGPL-licensed components (`AetherEngine` and `FFmpegBuild`).
+When distributing binary builds (`.ipa` / TestFlight / App Store), include this notice together with the applicable license texts and corresponding source references for LGPL-licensed components (`AetherEngine`, `FFmpegBuild` and the statically linked `FriBidi`).
 
 Protocol design references OSM / ETKN server endpoints and client conventions from `hbq0405/OneStopMedia` and `hbq0405/etkn-tv`.

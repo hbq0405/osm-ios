@@ -49,6 +49,7 @@ public actor OSMPlaybackPreferencesStore {
     private let audioOrdinalMapKey = "osm.ios.pref.seasonAudioOrdinal.v1"
     private let playbackRateKey = "osm.ios.pref.playbackRate.v1"
     private let subtitleScaleKey = "osm.ios.pref.subtitleScale.v1"
+    private let usesOriginalSubtitleStyleKey = "osm.ios.pref.usesOriginalSubtitleStyle.v1"
     private let subtitleChoiceMapKey = "osm.ios.pref.subtitleChoice.v1"
     private let danmakuSettingsKey = "osm.ios.pref.danmakuSettings.v1"
     private let danmakuSwitchKey = "osm.ios.pref.danmakuSwitch.v1"
@@ -96,6 +97,15 @@ public actor OSMPlaybackPreferencesStore {
 
     public func setSubtitleScale(_ scale: Double, scope: OSMPreferenceScope = .global) {
         defaults.set(scale, forKey: storageKey(subtitleScaleKey, scope: scope))
+    }
+
+    /// Whether ASS subtitles look the way their author made them.
+    public func usesOriginalSubtitleStyle(scope: OSMPreferenceScope = .global) -> Bool {
+        defaults.object(forKey: storageKey(usesOriginalSubtitleStyleKey, scope: scope)) as? Bool ?? true
+    }
+
+    public func setUsesOriginalSubtitleStyle(_ usesOriginal: Bool, scope: OSMPreferenceScope = .global) {
+        defaults.set(usesOriginal, forKey: storageKey(usesOriginalSubtitleStyleKey, scope: scope))
     }
 
     /// `titleId` is the series for episodes, otherwise the item itself.

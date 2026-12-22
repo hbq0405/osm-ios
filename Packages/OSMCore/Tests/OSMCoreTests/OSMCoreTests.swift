@@ -1091,6 +1091,34 @@ struct OSMAPIClientBrowsingTests {
         #expect(MockAPIURLProtocol.lastRequest?.httpMethod == "POST")
     }
 
+    @Test func assLinesReadAsPlainText() {
+        #expect(OSMASSLine.plainText(#"12,0,Default,,0,0,0,,{\c&H0000FF&\b1}你好{\r}，世界\N第二行\h完"#) == "你好，世界\n第二行 完")
+        // Commas belong to the text from the ninth field on.
+        #expect(OSMASSLine.plainText("3,0,Default,,0,0,0,,a, b, c") == "a, b, c")
+        // A drawing is not text, \pos does not start one, and \p0 ends it.
+        #expect(OSMASSLine.plainText(#"4,2,Default,,0,0,0,,{\an7\pos(40,40)\p1}m 0 0 l 120 0{\p0}"#) == nil)
+        #expect(OSMASSLine.plainText(#"5,2,Default,,0,0,0,,{\p1}m 0 0{\p0}Sign"#) == "Sign")
+        #expect(OSMASSLine.plainText(#"6,0,Default,,0,0,0,,{\pos(1,2)}Sign"#) == "Sign")
+        // An unclosed brace is text.
+        #expect(OSMASSLine.plainText("7,0,Default,,0,0,0,,a {b") == "a {b")
+    }
+
+    @Test func assScriptsDoNotAskForPingFang() {
+        let style = "Style: Top,PingFang SC,36,&H0000FFFF"
+        #expect(OSMASSLine.replacingPingFang(in: style, with: "Noto Sans SC") == "Style: Top,Noto Sans SC,36,&H0000FFFF")
+        #expect(OSMASSLine.replacingPingFang(in: #"{\fnPingFangTC-Semibold\fs30}x"#, with: "Noto Sans SC") == #"{\fnNoto Sans SC\fs30}x"#)
+        #expect(OSMASSLine.replacingPingFang(in: "Style: A,Arial,36", with: "Noto Sans SC") == "Style: A,Arial,36")
+    }
+
+    @Test func originalSubtitleStyleIsRememberedPerAccount() async {
+        let store = OSMPlaybackPreferencesStore(suiteName: "osm.tests.\(UUID().uuidString)")
+        let alice = OSMPreferenceScope(serverId: "s", serverEntry: "", userId: "alice")
+        #expect(await store.usesOriginalSubtitleStyle(scope: alice))
+        await store.setUsesOriginalSubtitleStyle(false, scope: alice)
+        #expect(await !store.usesOriginalSubtitleStyle(scope: alice))
+        #expect(await store.usesOriginalSubtitleStyle())
+    }
+
     @Test("PreviewThumbnails picks the nearest frame, accepts 204 and keeps the token out of the cache key")
     func previewThumbnails() async throws {
         let client = makeClient()

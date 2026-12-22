@@ -1,3 +1,4 @@
+import AetherEngine
 import CoreGraphics
 import Foundation
 import OSMCore
@@ -43,6 +44,8 @@ public struct OSMPlayerTrack: Identifiable, Equatable, Sendable {
 public struct OSMRenderedSubtitleCue: Identifiable, Sendable {
     public enum Content: Sendable {
         case text(String)
+        /// An event of the running `OSMASSScript`, see `OSMASSLine`.
+        case ass(String)
         case bitmap(CGImage, position: CGRect, canvasSize: CGSize)
     }
 
@@ -57,6 +60,17 @@ public struct OSMRenderedSubtitleCue: Identifiable, Sendable {
         self.endTime = endTime
         self.content = content
     }
+}
+
+/// What the events of an ASS subtitle track refer to.
+public struct OSMASSScript: Sendable {
+    /// Changes with the contents, which are too large to be compared.
+    let id = UUID()
+    let trackId: Int
+    /// Script info and styles.
+    let header: String
+    /// Fonts that come with the file.
+    let fonts: [FontAttachment]
 }
 
 /// Where the picture is while an AirPlay receiver plays the sound.
@@ -124,6 +138,8 @@ public protocol OSMPlayerBackendProtocol: AnyObject {
     var onDiagnosticsChange: ((OSMPlayerDiagnostics) -> Void)? { get set }
     var onTracksChange: (([OSMPlayerTrack], Int?, [OSMPlayerTrack], Int?) -> Void)? { get set }
     var onSubtitleCuesChange: (([OSMRenderedSubtitleCue]) -> Void)? { get set }
+    /// The script of the active subtitle track, `nil` unless that is an ASS one.
+    var onASSScriptChange: ((OSMASSScript?) -> Void)? { get set }
     var onVideoSizeChange: ((CGSize) -> Void)? { get set }
     var onAirPlayPictureChange: ((OSMAirPlayPicture) -> Void)? { get set }
 

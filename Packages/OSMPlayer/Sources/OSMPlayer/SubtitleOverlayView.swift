@@ -48,10 +48,11 @@ public struct OSMSubtitleOverlayView: View {
                 return nil
             }
             let textCues = activeCues.compactMap { cue -> (String, String)? in
-                if case .text(let value) = cue.content {
-                    return (cue.id, value)
+                switch cue.content {
+                case .text(let value): (cue.id, value)
+                case .ass(let line): OSMASSLine.plainText(line).map { (cue.id, $0) }
+                case .bitmap: nil
                 }
-                return nil
             }
 
             ZStack(alignment: .topLeading) {
