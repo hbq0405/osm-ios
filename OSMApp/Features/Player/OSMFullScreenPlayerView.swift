@@ -538,7 +538,7 @@ struct OSMFullScreenPlayerView: View {
     /// Never in the middle, where they would cover the picture: above the progress bar in narrow windows, otherwise on
     /// the line below it.
     private var transportButtons: some View {
-        HStack(spacing: isCompactWidth ? 14 : 8) {
+        HStack(spacing: isCompactWidth ? 14 : 20) {
             let isEpisode = item.type == "Episode"
             // A video on its way back after a background trip can already be told to play or not.
             let isPlaying = session.isRestoring ? session.playsAfterRestore : session.status.isPlaying
