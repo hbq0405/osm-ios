@@ -48,7 +48,7 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
 ├── OSMApp/                      # SwiftUI 主应用（首页、媒体库、音乐、照片、详情、播放器、管理）
 ├── scripts/
 │   └── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）
-└── .github/workflows/ci.yml     # 单元测试、脚本校验与 iOS Release Archive 验收 CI
+└── .github/workflows/ci.yml     # 单元测试、脚本校验、iOS Release Archive 验收与发布 CI
 ```
 
 ## 本地构建与测试
@@ -78,6 +78,12 @@ open OSM.xcodeproj
 
 # 如本机空间有限，可指定外部目录存放 SPM 缓存、Archive 与 .ipa：
 OSM_IOS_BUILD_ROOT=/path/to/external/osm-ios ./scripts/build-ipa.sh
+```
+
+### 发布版本
+先修改 `project.yml` 的 `MARKETING_VERSION` 与 `OSMClientIdentity` 的默认 `appVersion` 并合并到 `main`，再推送同名标签（如 `v0.2.0`），GitHub Actions 会编译未签名 `.ipa` 并发布到 Releases：
+```bash
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 ## 许可与第三方开源声明
