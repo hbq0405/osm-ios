@@ -14,19 +14,12 @@ permissions:
 jobs:
   core-tests-and-lint:
     name: OSMCore Unit Tests & Script Lint
-    runs-on: macos-15
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Select Xcode 16.3+ Toolchain
-        run: |
-          XCODE_APP="$(ls -d /Applications/Xcode_16.[3-9]*.app /Applications/Xcode_2*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -n "$XCODE_APP" ]]; then
-            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
-          fi
-          xcodebuild -version
-          swift --version
 
       - name: Run OSMCore Swift Testing Suite
         working-directory: Packages/OSMCore
