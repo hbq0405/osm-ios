@@ -365,13 +365,12 @@ public struct OSMResumeCard: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(OSMTheme.textPrimary)
                     .lineLimit(1)
-                if item.type == "Episode" {
-                    let ep = [item.episodeCodeLabel, item.name].compactMap { $0 }.joined(separator: " · ")
-                    Text(ep)
-                        .font(.caption)
-                        .foregroundStyle(OSMTheme.textSecondary)
-                        .lineLimit(1)
-                }
+                // Always there: the first card decides how tall the row is.
+                let ep = item.type == "Episode" ? [item.episodeCodeLabel, item.name].compactMap { $0 }.joined(separator: " · ") : " "
+                Text(ep)
+                    .font(.caption)
+                    .foregroundStyle(OSMTheme.textSecondary)
+                    .lineLimit(1)
             }
         }
     }
