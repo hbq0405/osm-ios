@@ -41,7 +41,7 @@ public struct OSMPreferenceScope: Sendable, Hashable, Codable {
 ///   per season across episodes and restarts without trusting inconsistent language tags/indices)
 /// - Playback speed, subtitle size, and the subtitle picked per series (or movie)
 /// - Danmaku switch and looks
-/// - Per-library sort memory
+/// - Per-library sort and filter memory
 /// - Per-account search history
 public actor OSMPlaybackPreferencesStore {
     private let defaults: UserDefaults
@@ -54,6 +54,7 @@ public actor OSMPlaybackPreferencesStore {
     private let danmakuSettingsKey = "osm.ios.pref.danmakuSettings.v1"
     private let danmakuSwitchKey = "osm.ios.pref.danmakuSwitch.v1"
     private let librarySortMapKey = "osm.ios.pref.librarySort.v1"
+    private let libraryFilterMapKey = "osm.ios.pref.libraryFilter.v1"
     private let searchHistoryKey = "osm.ios.pref.searchHistory.v1"
 
     public init(suiteName: String? = nil) {
@@ -239,6 +240,22 @@ public actor OSMPlaybackPreferencesStore {
         }
         map[libraryId] = pref
         saveCodable(map, forKey: key)
+    }
+
+    // MARK: - Per-Library Filter Persistence
+
+    public func libraryFilter(for libraryId: String, scope: OSMPreferenceScope = .global) -> OSMLibraryFilter {
+        libraryFilters(scope: scope)[libraryId] ?? OSMLibraryFilter()
+    }
+
+    public func setLibraryFilter(_ filter: OSMLibraryFilter, for libraryId: String, scope: OSMPreferenceScope = .global) {
+        var map = libraryFilters(scope: scope)
+        map[libraryId] = filter.activeCount > 0 ? filter : nil
+        saveCodable(map, forKey: storageKey(libraryFilterMapKey, scope: scope))
+    }
+
+    private func libraryFilters(scope: OSMPreferenceScope) -> [String: OSMLibraryFilter] {
+        loadCodable(forKey: storageKey(libraryFilterMapKey, scope: scope)) ?? [:]
     }
 
     // MARK: - Search History
