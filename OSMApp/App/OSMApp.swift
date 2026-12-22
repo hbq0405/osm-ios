@@ -4,6 +4,7 @@ import SwiftUI
 
 @main
 struct OSMiOSApp: App {
+    @UIApplicationDelegateAdaptor private var appDelegate: OSMAppDelegate
     @State private var appState = OSMAppState()
 
     var body: some Scene {
@@ -37,19 +38,13 @@ struct OSMRootContainerView: View {
                 }
             } else if appState.isLoggedIn {
                 OSMMainShellView()
+                    .osmActionNotice()
                     .id(appState.sessionID)
             } else {
                 LoginView()
             }
         }
-        .fullScreenCover(item: Binding(
-            get: { appState.activePlayback },
-            set: { appState.activePlayback = $0 }
-        )) { launch in
-            OSMFullScreenPlayerView(launch: launch)
-                .id(launch.id)
-                .environment(appState)
-        }
+        .osmPlayerCover(inSearch: false)
         .sheet(isPresented: Binding(
             get: { appState.searchPresented },
             set: { appState.searchPresented = $0 }
@@ -98,25 +93,75 @@ struct OSMRootContainerView: View {
     }
 }
 
+extension View {
+    /// Presents the player from the search sheet while that is open: presenting it from the root
+    /// would tear the sheet down and lose the results and pages opened in it.
+    func osmPlayerCover(inSearch: Bool) -> some View {
+        modifier(OSMPlayerCoverModifier(inSearch: inSearch))
+    }
+}
+
+private struct OSMPlayerCoverModifier: ViewModifier {
+    @Environment(OSMAppState.self) private var appState
+    let inSearch: Bool
+
+    func body(content: Content) -> some View {
+        content.fullScreenCover(item: Binding(
+            get: { appState.searchPresented == inSearch ? appState.activePlayback : nil },
+            set: { appState.activePlayback = $0 }
+        )) { playback in
+            OSMFullScreenPlayerView(playback: playback)
+                // Started from a search result's menu while the keyboard is up, the controls would stay raised.
+                .ignoresSafeArea(.keyboard)
+                .id(playback.id)
+                .environment(appState)
+        }
+    }
+}
+
 /// Adaptive shell:
 /// - **iPhone**: MoviePilot-inspired 4+1 Floating Liquid Glass bottom dock + standalone Search pill
 /// - **iPad**: Native `NavigationSplitView` sidebar workbench + top search toolbar
 struct OSMMainShellView: View {
     @Environment(OSMAppState.self) private var appState
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var columnVisibility = NavigationSplitViewVisibility.all
+    @State private var visitedTabs: Set<OSMRootTab> = []
 
     var body: some View {
-        if sizeClass == .regular {
+        // Large iPhones are horizontally regular in landscape too; switching shells there would drop
+        // every tab's state each time a video is played in landscape.
+        if sizeClass == .regular && verticalSizeClass == .regular {
             iPadSplitShell
         } else {
             iPhoneFloatingDockShell
         }
     }
 
+    /// Keeps one split view alive per visited tab. A `TabView` does not work here: inside the detail column
+    /// it loses the navigation path, and around the split views it breaks their safe area.
     private var iPadSplitShell: some View {
-        NavigationSplitView {
+        ZStack {
+            ForEach(appState.visibleTabs) { tab in
+                let isSelected = appState.selectedTab == tab
+                if isSelected || visitedTabs.contains(tab) {
+                    splitView(for: tab)
+                        .opacity(isSelected ? 1 : 0)
+                        .allowsHitTesting(isSelected)
+                        .accessibilityHidden(!isSelected)
+                }
+            }
+        }
+        .onChange(of: appState.selectedTab, initial: true) { _, tab in
+            visitedTabs.insert(tab)
+        }
+    }
+
+    private func splitView(for tab: OSMRootTab) -> some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             List(appState.visibleTabs, selection: Binding<OSMRootTab?>(
-                get: { appState.selectedTab },
+                get: { tab },
                 set: { if let v = $0 { appState.selectedTab = v } }
             )) { tab in
                 Label(tab.title, systemImage: tab.icon)
@@ -134,7 +179,7 @@ struct OSMMainShellView: View {
             }
         } detail: {
             ZStack(alignment: .bottom) {
-                tabContent(for: appState.selectedTab)
+                tabContent(for: tab)
                 if appState.musicPlayer.currentTrack != nil {
                     OSMMiniMusicBar()
                         .padding(.horizontal, 24)
@@ -146,7 +191,7 @@ struct OSMMainShellView: View {
 
     private var iPhoneFloatingDockShell: some View {
         ZStack(alignment: .bottom) {
-            tabContent(for: appState.selectedTab)
+            persistentTabs
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             VStack(spacing: 10) {
@@ -209,6 +254,21 @@ struct OSMMainShellView: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
+        }
+    }
+
+    /// Keeps every visited tab alive (navigation path, scroll position, loaded items). The system tab bar
+    /// stays hidden in favor of the floating dock.
+    private var persistentTabs: some View {
+        TabView(selection: Binding(
+            get: { appState.selectedTab },
+            set: { appState.selectedTab = $0 }
+        )) {
+            ForEach(appState.visibleTabs) { tab in
+                tabContent(for: tab)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(tab)
+            }
         }
     }
 

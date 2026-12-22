@@ -128,7 +128,7 @@ struct ManageAndProfileView: View {
 
     private var identityCard: some View {
         HStack(spacing: 14) {
-            AsyncImage(url: appState.userAvatarURL()) { phase in
+            OSMRemoteImage(url: appState.userAvatarURL()) { phase in
                 if case .success(let image) = phase {
                     image.resizable().scaledToFill()
                 } else {

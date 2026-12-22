@@ -134,10 +134,7 @@ struct MusicLibraryView: View {
             await loadCurrentTab(reset: true)
         }
         .task {
-            triggerLoad(reset: true)
-        }
-        .onDisappear {
-            loadTask?.cancel()
+            if isCurrentTabEmpty, !isLoading { triggerLoad(reset: true) }
         }
     }
 
@@ -983,7 +980,7 @@ private struct MusicArtistAvatar: View {
     let accent: Color
 
     var body: some View {
-        AsyncImage(url: url, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
+        OSMRemoteImage(url: url, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
             if case .success(let image) = phase {
                 image.resizable().scaledToFill()
             } else {

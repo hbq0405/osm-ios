@@ -328,6 +328,7 @@ public actor OSMAPIClient {
         sortBy: String = "DateCreated",
         sortOrder: String = "Descending",
         filters: String? = nil,
+        filter: OSMLibraryFilter = OSMLibraryFilter(),
         searchTerm: String? = nil,
         startIndex: Int = 0,
         limit: Int = 40,
@@ -349,11 +350,36 @@ public actor OSMAPIClient {
         }
         if let filters, !filters.isEmpty {
             query.append(URLQueryItem(name: "Filters", value: filters))
+        } else if !filter.status.isEmpty {
+            query.append(URLQueryItem(name: "Filters", value: filter.status))
+        }
+        for (name, values) in [("Genres", filter.genres), ("Tags", filter.tags), ("Years", filter.years)] where !values.isEmpty {
+            query.append(URLQueryItem(name: name, value: values.sorted().joined(separator: ",")))
         }
         if let searchTerm, !searchTerm.isEmpty {
             query.append(URLQueryItem(name: "SearchTerm", value: searchTerm))
         }
         return try await request(method: "GET", path: "\(encodedUserPath)/Items", query: query)
+    }
+
+    /// Genres and tags of a library.
+    public func fetchLibraryFacets(parentId: String) async throws -> OSMLibraryFacets {
+        try await request(
+            method: "GET",
+            path: "/api/tv/Items/Filters",
+            query: [URLQueryItem(name: "ParentId", value: parentId)]
+        )
+    }
+
+    /// Years of a library, newest first. Only the route without `/api/tv` lists them, and it is the slower
+    /// one: it reads the metadata of every item.
+    public func fetchLibraryYears(parentId: String) async throws -> [String] {
+        let facets: OSMLibraryFacets = try await request(
+            method: "GET",
+            path: "/Items/Filters",
+            query: [URLQueryItem(name: "ParentId", value: parentId)]
+        )
+        return facets.years
     }
 
     public func fetchLibraryFolders(
@@ -565,6 +591,31 @@ public actor OSMAPIClient {
         )
     }
 
+    /// The person as an item: name, portrait and biography (`overview`).
+    public func fetchPerson(personId: String) async throws -> OSMMediaItem {
+        let encoded = personId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? personId
+        return try await request(method: "GET", path: "/api/tv/Persons/\(encoded)")
+    }
+
+    /// Works of a person in the visible libraries, in the order they were added; the server offers no other.
+    public func fetchPersonItems(
+        personId: String,
+        includeItemTypes: String,
+        startIndex: Int = 0,
+        limit: Int
+    ) async throws -> OSMItemsPage<OSMMediaItem> {
+        let encoded = personId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? personId
+        return try await request(
+            method: "GET",
+            path: "/api/tv/Persons/\(encoded)/Items",
+            query: [
+                URLQueryItem(name: "IncludeItemTypes", value: includeItemTypes),
+                URLQueryItem(name: "StartIndex", value: String(startIndex)),
+                URLQueryItem(name: "Limit", value: String(limit))
+            ]
+        )
+    }
+
     public func fetchSeasons(seriesId: String) async throws -> [OSMMediaItem] {
         let encoded = seriesId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? seriesId
         let page: OSMItemsPage<OSMMediaItem> = try await request(
@@ -587,6 +638,29 @@ public actor OSMAPIClient {
             query.append(URLQueryItem(name: "SeasonId", value: seasonId))
         }
         return try await request(method: "GET", path: "/api/tv/Shows/\(encoded)/Episodes", query: query)
+    }
+
+    /// The episode the server recommends playing next for a series (in-progress first, otherwise the
+    /// first playable one), optionally restricted to one season. `nil` when nothing is playable.
+    public func fetchPlaybackTarget(seriesId: String, seasonId: String? = nil) async throws -> OSMMediaItem? {
+        let encoded = seriesId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? seriesId
+        var query = [URLQueryItem(name: "Fields", value: "Id,SeasonId")]
+        if let seasonId, !seasonId.isEmpty {
+            query.append(URLQueryItem(name: "SeasonId", value: seasonId))
+        }
+        let page: OSMItemsPage<OSMMediaItem> = try await request(
+            method: "GET",
+            path: "/api/tv/Shows/\(encoded)/PlaybackTarget",
+            query: query
+        )
+        return page.items.first
+    }
+
+    /// The next playable episode, continuing into the following season. `nil` after the last one.
+    public func fetchNextEpisode(itemId: String) async throws -> OSMMediaItem? {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        let page: OSMItemsPage<OSMMediaItem> = try await request(method: "GET", path: "/api/tv/Items/\(encoded)/NextEpisode")
+        return page.items.first
     }
 
     public func fetchSimilarItems(itemId: String, limit: Int = 12) async throws -> [OSMMediaItem] {
@@ -615,6 +689,14 @@ public actor OSMAPIClient {
         )
     }
 
+    public func hideFromResume(itemId: String) async throws {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        try await requestNoContent(
+            method: "POST",
+            path: "\(encodedUserPath)/Items/\(encoded)/HideFromResume"
+        )
+    }
+
     // MARK: - Playback, Danmaku & Progress Reporting
 
     public func fetchPlaybackInfo(itemId: String) async throws -> OSMPlaybackInfoResponse {
@@ -626,13 +708,41 @@ public actor OSMAPIClient {
         )
     }
 
-    public func fetchDanmaku(itemId: String, playSessionId: String? = nil) async throws -> OSMDanmakuResponse {
+    /// Timeline previews of a media source, or `nil` when the server has not generated any (HTTP 204).
+    public func fetchPreviewThumbnails(itemId: String, mediaSourceId: String) async throws -> OSMPreviewThumbnails? {
         let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
-        var query: [URLQueryItem] = []
-        if let playSessionId, !playSessionId.isEmpty {
-            query.append(URLQueryItem(name: "PlaySessionId", value: playSessionId))
+        let data = try await sendRaw(
+            method: "GET",
+            path: "/api/tv/Items/\(encoded)/PreviewThumbnails",
+            query: [URLQueryItem(name: "MediaSourceId", value: mediaSourceId)],
+            bodyData: nil,
+            authenticated: true
+        )
+        guard !data.isEmpty else { return nil }
+        do {
+            return try decoder.decode(OSMPreviewThumbnails.self, from: data)
+        } catch {
+            throw OSMAPIError.decodingError(error.localizedDescription)
         }
-        return try await request(method: "GET", path: "/api/tv/Items/\(encoded)/Danmaku", query: query)
+    }
+
+    /// The comments of the two minutes from `start` on. Asked for as this device's own choice, whatever the user's switch
+    /// on the server says, which may not have been reached.
+    public func fetchDanmaku(itemId: String, playSessionId: String, start: TimeInterval) async throws -> OSMDanmakuResponse {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        return try await request(method: "GET", path: "/api/tv/Items/\(encoded)/Danmaku", query: [
+            URLQueryItem(name: "start", value: String(Int(start * 1000))),
+            URLQueryItem(name: "session", value: String(playSessionId.prefix(100))),
+            URLQueryItem(name: "local", value: "true")
+        ])
+    }
+
+    public func fetchDanmakuPreference() async throws -> OSMDanmakuPreference {
+        try await request(method: "GET", path: "/api/tv/Users/Me/Danmaku")
+    }
+
+    public func setDanmakuEnabled(_ enabled: Bool) async throws {
+        try await requestNoContent(method: "POST", path: "/api/tv/Users/Me/Danmaku", body: ["enabled": enabled])
     }
 
     public func requestSubtitleTranslation(
@@ -744,6 +854,8 @@ public actor OSMAPIClient {
         if !query.isEmpty {
             let existing = components.queryItems ?? []
             components.queryItems = existing + query
+            // `URLComponents` leaves "+" as it is, which the server reads as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
         guard let url = components.url else {
             throw OSMAPIError.invalidURL(base + path)
@@ -807,8 +919,8 @@ public actor OSMAPIClient {
         } catch let routeError as OSMServerRouteError {
             throw routeError
         } catch {
-            // If dynamic Cloudflare port changed, invalidate and retry once.
-            if !isRetryAfterRouteRefresh && base != serverEntry {
+            // If dynamic Cloudflare port changed, invalidate and retry once. A cancelled request says nothing about the route.
+            if !isRetryAfterRouteRefresh && base != serverEntry && !Task.isCancelled {
                 await routeResolver.invalidate(entry: serverEntry, failedTarget: base, force: true)
                 return try await sendRaw(
                     method: method,

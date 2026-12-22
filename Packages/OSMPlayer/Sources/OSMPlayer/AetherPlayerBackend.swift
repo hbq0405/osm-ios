@@ -1,8 +1,11 @@
 import AetherEngine
 import Combine
+import CoreGraphics
 import Foundation
 import OSMCore
-import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Primary iOS/iPadOS hardware decoding playback backend powered by `AetherEngine`.
 ///
@@ -14,6 +17,8 @@ import SwiftUI
 /// - Live `$activeVideoDecoder` & `$activeAudioDecoder` stats readout
 @MainActor
 public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
+    static let externalSubtitleTrackIDBase = AetherEngine.externalSubtitleTrackIDBase
+
     public let engine: AetherEngine
 
     public var onStatusChange: ((OSMPlaybackStatus) -> Void)?
@@ -21,12 +26,26 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     public var onDiagnosticsChange: ((OSMPlayerDiagnostics) -> Void)?
     public var onTracksChange: (([OSMPlayerTrack], Int?, [OSMPlayerTrack], Int?) -> Void)?
     public var onSubtitleCuesChange: (([OSMRenderedSubtitleCue]) -> Void)?
+    public var onASSScriptChange: ((OSMASSScript?) -> Void)?
     public var onVideoSizeChange: ((CGSize) -> Void)?
+    public var onAirPlayPictureChange: ((OSMAirPlayPicture) -> Void)?
+    public var restoresInBackground = false
 
     private var cancellables: Set<AnyCancellable> = []
     private var diagnostics = OSMPlayerDiagnostics()
     private var currentDuration: TimeInterval = 0
     private var currentTimeValue: TimeInterval = 0
+    private var restoreGeneration = 0
+    private var isRestoring = false
+    /// How often the app went to the background.
+    private var departures = 0
+    private var loadedRequest: OSMPlaybackLoadRequest?
+    private var activeTracks: (audio: Int?, subtitle: Int?)
+    private var assScript: OSMASSScript?
+
+    /// While the video is released in the background and rebuilt afterwards the engine publishes empty tracks, a zero
+    /// clock and passing states. None of that is playback the session should follow.
+    private var holdsEngineState: Bool { isRestoring || engine.needsForegroundVideoRestore }
 
     public init() throws {
         let instance = try AetherEngine()
@@ -36,35 +55,25 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     }
 
     private func bindPublishers() {
+        #if canImport(UIKit)
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in self?.departures += 1 }
+            .store(in: &cancellables)
+        #endif
+
         engine.$state
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
-                guard let self else { return }
-                let mapped: OSMPlaybackStatus
-                switch state {
-                case .idle:
-                    mapped = .idle
-                case .loading:
-                    mapped = .loading
-                case .playing:
-                    mapped = .playing
-                case .paused:
-                    mapped = .paused
-                case .seeking:
-                    mapped = .buffering
-                case .ended:
-                    mapped = .ended
-                case .error(let message):
-                    mapped = .failed(message)
-                }
-                self.onStatusChange?(mapped)
+                // A released video is always a paused one, and that much the session has to know.
+                guard let self, !self.holdsEngineState || (state == .paused && !self.isRestoring) else { return }
+                self.onStatusChange?(Self.status(for: state))
             }
             .store(in: &cancellables)
 
         engine.clock.$currentTime
             .receive(on: DispatchQueue.main)
             .sink { [weak self] time in
-                guard let self else { return }
+                guard let self, !self.holdsEngineState else { return }
                 self.currentTimeValue = time
                 self.onTimeChange?(time, self.currentDuration)
             }
@@ -73,7 +82,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         engine.$duration
             .receive(on: DispatchQueue.main)
             .sink { [weak self] duration in
-                guard let self else { return }
+                guard let self, !self.holdsEngineState else { return }
                 self.currentDuration = duration
                 self.onTimeChange?(self.currentTimeValue, duration)
             }
@@ -123,20 +132,8 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         )
         .receive(on: DispatchQueue.main)
         .sink { [weak self] audios, activeAudio, subs, activeSub in
-            guard let self else { return }
-            let audioList = audios.map {
-                OSMPlayerTrack(id: $0.id, title: $0.name, language: $0.language, codec: $0.codec, isExternal: false)
-            }
-            let subList = subs.map {
-                OSMPlayerTrack(
-                    id: $0.id,
-                    title: $0.name,
-                    language: $0.language,
-                    codec: $0.codec,
-                    isExternal: $0.id >= AetherEngine.externalSubtitleTrackIDBase
-                )
-            }
-            self.onTracksChange?(audioList, activeAudio, subList, activeSub)
+            guard let self, !self.holdsEngineState else { return }
+            self.publishTracks(audios, activeAudio, subs, activeSub)
         }
         .store(in: &cancellables)
 
@@ -144,6 +141,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] cues in
                 guard let self else { return }
+                let isASS = (self.holdsEngineState ? self.assScript?.header : self.activeASSHeader) != nil
                 let mapped: [OSMRenderedSubtitleCue] = cues.compactMap { cue -> OSMRenderedSubtitleCue? in
                     switch cue.body {
                     case .text(let value):
@@ -151,7 +149,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
                             id: "\(cue.id)",
                             startTime: cue.startTime,
                             endTime: cue.endTime,
-                            content: .text(value)
+                            content: isASS ? .ass(value) : .text(value)
                         )
                     case .richText(let runs):
                         let joined = runs.map(\.text).joined()
@@ -179,6 +177,19 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
             }
             .store(in: &cancellables)
 
+        Publishers.CombineLatest4(
+            engine.$subtitleTracks,
+            engine.$activeSubtitleTrackIndex,
+            engine.$sidecarASSHeader,
+            engine.$fontAttachments
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            guard let self, !self.holdsEngineState else { return }
+            self.publishASSScript()
+        }
+        .store(in: &cancellables)
+
         Publishers.CombineLatest3(
             engine.$sourceVideoWidth,
             engine.$sourceVideoHeight,
@@ -190,18 +201,182 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
             if let displaySize, displaySize.width > 0, displaySize.height > 0 {
                 self.onVideoSizeChange?(displaySize)
             } else if width > 0, height > 0 {
-                self.onVideoSizeChange?(CGSize(width: CGFloat(width), height: CGFloat(height)))
+                let displayWidth = Double(width) * self.engine.sourceVideoPixelAspectRatio
+                self.onVideoSizeChange?(CGSize(width: displayWidth, height: Double(height)))
             }
         }
         .store(in: &cancellables)
+
+        Publishers.CombineLatest(engine.$airPlayPictureStaysLocal, engine.$airPlayPictureCanMoveToReceiver)
+            .map { staysLocal, canMove in !staysLocal ? OSMAirPlayPicture.followsSound : canMove ? .canMove : .staysHere }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.onAirPlayPictureChange?($0) }
+            .store(in: &cancellables)
+    }
+
+    private func publishTracks(_ audios: [TrackInfo], _ activeAudio: Int?, _ subs: [TrackInfo], _ activeSub: Int?) {
+        let audioList = audios.map {
+            OSMPlayerTrack(id: $0.id, title: $0.name, language: $0.language, codec: $0.codec, isExternal: false)
+        }
+        let subList = subs.map {
+            OSMPlayerTrack(
+                id: $0.id,
+                title: $0.name,
+                language: $0.language,
+                codec: $0.codec,
+                isExternal: $0.id >= Self.externalSubtitleTrackIDBase
+            )
+        }
+        activeTracks = (activeAudio, activeSub)
+        onTracksChange?(audioList, activeAudio, subList, activeSub)
+    }
+
+    private var activeASSHeader: String? {
+        guard let id = engine.activeSubtitleTrackIndex else { return nil }
+        if id >= Self.externalSubtitleTrackIDBase { return engine.sidecarASSHeader }
+        guard let track = engine.subtitleTracks.first(where: { $0.id == id }), ["ass", "ssa"].contains(track.codec) else { return nil }
+        return track.assHeader ?? ""
+    }
+
+    private func publishASSScript() {
+        let header = activeASSHeader
+        let fonts = header == nil ? [] : engine.fontAttachments
+        let trackId = engine.activeSubtitleTrackIndex ?? -1
+        if let assScript, assScript.header == header, assScript.trackId == trackId, assScript.fonts.count == fonts.count { return }
+        guard assScript != nil || header != nil else { return }
+        assScript = header.map { OSMASSScript(trackId: trackId, header: $0, fonts: fonts) }
+        // The engine draws subtitles into the Picture in Picture window of a video decoded in software, and would show
+        // the tags of an ASS line as they are. So late that they never come up is the only way to leave them out.
+        engine.setSoftwareSubtitleDelay(header == nil ? 0 : 1e7)
+        onASSScriptChange?(assScript)
+    }
+
+    private static func status(for state: PlaybackState) -> OSMPlaybackStatus {
+        switch state {
+        case .idle: return .idle
+        case .loading: return .loading
+        case .playing: return .playing
+        case .paused: return .paused
+        case .seeking: return .buffering
+        case .ended: return .ended
+        case .error(let message): return .failed(message)
+        }
+    }
+
+    public var needsRestore: Bool { engine.needsForegroundVideoRestore }
+
+    /// Rebuilds a video the engine released in the background, paused at the same position with the same tracks.
+    public func restoreAfterBackground() async throws {
+        restoreGeneration += 1
+        let generation = restoreGeneration
+        isRestoring = true
+        func isCurrent() -> Bool { generation == restoreGeneration && !Task.isCancelled }
+        var failure: Error?
+        var departure: Int
+        repeat {
+            while isCurrent(), !Self.isAppActive, !restoresInBackground { try? await Task.sleep(for: .milliseconds(50)) }
+            departure = departures
+            let loadFailed = failure != nil
+            failure = nil
+            do {
+                if loadFailed {
+                    try await reopenWhereReleased()
+                } else {
+                    try await engine.reloadAtCurrentPosition { $0.autoplay = false }
+                }
+                // A paused load returns before there is a picture.
+                while isCurrent(), !engine.needsForegroundVideoRestore {
+                    if case .error(let message) = engine.state {
+                        failure = OSMPlaybackRestoreError(errorDescription: message)
+                        break
+                    }
+                    if engine.state != .loading, engine.state != .seeking,
+                       restoresInBackground || engine.hasFirstFrameReadyForDisplay && Self.isAppActive { break }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            } catch {
+                failure = error
+            }
+            // Leaving again takes the video, or its connection, away from the rebuild: start over once back.
+        } while isCurrent() && departures != departure && (failure != nil || engine.needsForegroundVideoRestore)
+        // Let everything the rebuild published on the main queue pass before listening again.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        guard generation == restoreGeneration else { throw CancellationError() }
+        isRestoring = false
+        restoresInBackground = false
+        if let failure { throw failure }
+
+        currentTimeValue = engine.currentTime
+        currentDuration = engine.duration
+        onTimeChange?(currentTimeValue, currentDuration)
+        publishTracks(engine.audioTracks, engine.activeAudioTrackIndex, engine.subtitleTracks, engine.activeSubtitleTrackIndex)
+        publishASSScript()
+        onStatusChange?(Self.status(for: engine.state))
+    }
+
+    /// A load that failed leaves the engine without position and tracks to rebuild from.
+    private func reopenWhereReleased() async throws {
+        guard var request = loadedRequest else { return }
+        request.startPosition = currentTimeValue
+        request.initialAudioStreamIndex = activeTracks.audio
+        request.initialSubtitleTrackId = activeTracks.subtitle
+        request.suppressNativeSubtitles = activeTracks.subtitle == nil
+        try await open(request, autoplay: false)
+    }
+
+    static var isAppActive: Bool {
+        #if canImport(UIKit)
+        UIApplication.shared.applicationState == .active
+        #else
+        true
+        #endif
+    }
+
+    static var isAppInBackground: Bool {
+        #if canImport(UIKit)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
+
+    public var replacesItemInPlace: Bool { engine.pictureInPictureActive || Self.isAppInBackground }
+
+    /// A new load or a stop takes over from a restore still running.
+    private func abandonRestore() {
+        restoreGeneration += 1
+        isRestoring = false
+        restoresInBackground = false
     }
 
     public func load(_ request: OSMPlaybackLoadRequest) async throws {
+        abandonRestore()
         diagnostics = OSMPlayerDiagnostics()
         onDiagnosticsChange?(diagnostics)
+        currentTimeValue = request.startPosition
+        currentDuration = 0
+        loadedRequest = request
+        // The next episode often has the same styles, but never the same lines.
+        assScript = nil
+        onASSScriptChange?(nil)
 
+        try await open(request)
+        // The speed belongs to the loaded item: the engine falls back to 1x on every new load.
+        if request.rate != 1 { engine.setRate(request.rate) }
+        engine.play()
+    }
+
+    private func open(_ request: OSMPlaybackLoadRequest, autoplay: Bool = true) async throws {
         var options = LoadOptions()
+        options.autoplay = autoplay
         options.httpHeaders = request.httpHeaders
+        // The app's own subtitles reach neither the Picture in Picture window nor an AirPlay receiver.
+        options.prepareNativeSubtitles = true
+        options.preserveASSMarkup = true
+        options.transcodesVideoForAirPlayReceiver = true
         if !request.suppressNativeSubtitles, let subId = request.initialSubtitleTrackId, subId >= 0 {
             options.initialSubtitleTrackID = subId
         }
@@ -219,13 +394,22 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         if request.suppressNativeSubtitles {
             engine.clearSubtitle()
         }
-        engine.play()
+        // Asked for when Picture in Picture started, but it ends with the item.
+        if engine.pictureInPictureActive { engine.setNativeSubtitleRendering(true) }
+    }
+
+    /// The system does not tell a TV from a speaker, so the user does.
+    public func showPictureOnAirPlayReceiver() {
+        engine.setAirPlayReceiverShowsVideo(true)
     }
 
     public func play() { engine.play() }
     public func pause() { engine.pause() }
     public func togglePlayPause() { engine.togglePlayPause() }
-    public func stop() { engine.stop() }
+    public func stop() {
+        abandonRestore()
+        engine.stop()
+    }
     public func setRate(_ rate: Float) { engine.setRate(rate) }
 
     public func seek(to seconds: TimeInterval) async {
@@ -248,8 +432,18 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         engine.selectSidecarSubtitle(url: url, httpHeaders: httpHeaders)
     }
 
-    public static func prewarmNextEpisode(url: URL, httpHeaders: [String: String]) async {
+    public func prewarm(url: URL, httpHeaders: [String: String]) async {
         _ = await AetherEngine.prewarm(url: url, httpHeaders: httpHeaders)
+    }
+
+    /// Decodes a still from data the engine already holds. `nil` when that position is not cached.
+    public func scrubStill(at seconds: TimeInterval) async -> CGImage? {
+        guard engine.supportsCacheBackedStills else { return nil }
+        return await engine.scrubThumbnail(atSeconds: seconds)
+    }
+
+    public func releaseScrubStills() async {
+        await engine.releaseScrubPreviewDecoders()
     }
 
     private static func formatVideoRange(_ format: VideoFormat) -> String {
@@ -264,15 +458,6 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     }
 }
 
-public struct OSMAetherVideoSurface: View {
-    public let backend: AetherPlayerBackend
-
-    public init(backend: AetherPlayerBackend) {
-        self.backend = backend
-    }
-
-    public var body: some View {
-        AetherPlayerSurface(engine: backend.engine)
-            .background(Color.black)
-    }
+private struct OSMPlaybackRestoreError: LocalizedError {
+    let errorDescription: String?
 }

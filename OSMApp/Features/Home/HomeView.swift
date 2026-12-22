@@ -5,133 +5,51 @@ import SwiftUI
 struct HomeView: View {
     @Environment(OSMAppState.self) private var appState
 
-    @State private var heroItems: [OSMMediaItem] = []
-    @State private var resumeItems: [OSMMediaItem] = []
-    @State private var libraries: [OSMMediaItem] = []
-    @State private var latestByLibrary: [(library: OSMMediaItem, items: [OSMMediaItem])] = []
+    @State private var feed = HomeFeed()
     @State private var heroIndex = 0
-    @State private var isLoading = true
-    @State private var errorMessage: String?
+    @State private var isRefreshing = false
+
+    private static let heroHeight: CGFloat = 460
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             ScrollView {
             LazyVStack(alignment: .leading, spacing: 26) {
-                // Full-bleed Immersive Hero Carousel (MoviePilot iOS style in OSM Emerald Glass)
-                if !heroItems.isEmpty {
-                    heroCarousel
-                } else if isLoading {
-                    RoundedRectangle(cornerRadius: 0)
-                        .fill(OSMTheme.surface)
-                        .frame(height: 430)
-                        .overlay { ProgressView().tint(appState.accentColor) }
-                }
-
-                if let errorMessage {
-                    Label(errorMessage, systemImage: "wifi.exclamationmark")
-                        .font(.footnote)
-                        .foregroundStyle(OSMTheme.crimson)
-                        .padding(.horizontal, 18)
-                }
-
-                // Continue Watching Shelf
-                if !resumeItems.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        sectionHeader(title: "继续观看", subtitle: "\(resumeItems.count) 项未播完")
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 14) {
-                                ForEach(resumeItems) { item in
-                                    Button {
-                                        appState.play(item: item)
-                                    } label: {
-                                        OSMResumeCard(
-                                            item: item,
-                                            backdropURL: appState.imageURL(for: item, type: "Backdrop", maxWidth: 640)
-                                                ?? appState.imageURL(for: item, type: "Primary", maxWidth: 480),
-                                            accent: appState.accentColor
-                                        )
-                                        .frame(width: 248)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .contextMenu {
-                                        NavigationLink(value: item) {
-                                            Label("查看详情", systemImage: "info.circle")
-                                        }
-                                        Button {
-                                            appState.play(item: item, startFromBeginning: true)
-                                        } label: {
-                                            Label("从头播放", systemImage: "arrow.counterclockwise")
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 18)
-                        }
+                if let message = feed.totalFailure {
+                    ContentUnavailableView {
+                        Label("首页加载失败", systemImage: "wifi.exclamationmark")
+                    } description: {
+                        Text(message)
+                    } actions: {
+                        Button("重试") { Task { await feed.load(appState) } }
+                            .buttonStyle(.bordered)
                     }
-                }
-
-                // My Libraries Strip
-                if !libraries.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        sectionHeader(title: "我的媒体库")
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 12) {
-                                ForEach(libraries) { lib in
-                                    NavigationLink(value: LibraryNavTarget(library: lib)) {
-                                        OSMLibraryCard(
-                                            library: lib,
-                                            imageURL: appState.imageURL(for: lib, type: "Primary", maxWidth: 480),
-                                            accent: appState.accentColor,
-                                            cornerRadius: 16
-                                        )
-                                        .frame(width: 176)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.horizontal, 18)
-                        }
-                    }
-                }
-
-                // Per-Library Latest Shelves
-                ForEach(latestByLibrary, id: \.library.id) { section in
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            sectionHeader(title: "最新 · \(section.library.name)")
-                            Spacer()
-                            NavigationLink(value: LibraryNavTarget(library: section.library)) {
-                                Text("全部")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(appState.accentColor)
-                            }
-                            .padding(.trailing, 18)
-                        }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 13) {
-                                ForEach(section.items) { item in
-                                    NavigationLink(value: item) {
-                                        OSMPosterCard(
-                                            item: item,
-                                            imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
-                                            accent: appState.accentColor
-                                        )
-                                        .frame(width: 124)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.horizontal, 18)
-                        }
-                    }
+                    .frame(maxWidth: .infinity, minHeight: 600)
+                } else {
+                    sections
                 }
             }
             .padding(.bottom, appState.musicPlayer.currentTrack != nil ? 170 : 108)
         }
         .ignoresSafeArea(edges: .top)
         .refreshable {
-            await loadHomeData()
+            // In a task of its own: SwiftUI may cancel this one when the page updates.
+            isRefreshing = true
+            await Task { await feed.load(appState) }.value
+            isRefreshing = false
         }
+
+            // The system's spinner is hidden by the status bar, up to which the page reaches.
+            if isRefreshing {
+                ProgressView()
+                    .tint(appState.accentColor)
+                    .padding(9)
+                    .osmGlassPill()
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.trailing, 16)
+                    .padding(.top, 6)
+                    .allowsHitTesting(false)
+            }
 
             if let active = appState.activeAccount {
                 Button {
@@ -172,21 +90,178 @@ struct HomeView: View {
             LibraryDestinationView(library: target.library)
         }
         .task {
-            await loadHomeData()
+            // Runs again when the page comes back: only picks up what is missing.
+            await Task { await feed.loadMissing(appState) }.value
         }
+        .onUserDataChange { feed.apply($0) }
         .onChange(of: appState.homeRefreshRevision) { _, _ in
-            Task { await loadHomeData() }
+            Task { await feed.load(appState) }
         }
     }
 
-    private var heroCarousel: some View {
+    @ViewBuilder
+    private var sections: some View {
+        // Full-bleed Immersive Hero Carousel (MoviePilot iOS style in OSM Emerald Glass)
+        heroSection
+
+        // Continue Watching Shelf
+        let resumeItems = appState.displayedResumeItems(feed.resume.items)
+        if feed.resume.isUnknown || !resumeItems.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                sectionHeader(
+                    title: "继续观看",
+                    subtitle: resumeItems.isEmpty ? nil : "\(resumeItems.count) 项未播完",
+                    updateFailed: !resumeItems.isEmpty && feed.resume.error != nil
+                ) { await feed.loadResume(appState) }
+                if resumeItems.isEmpty {
+                    HomeShelfPlaceholder(cardWidth: 248, aspectRatio: 16.0 / 9.0, error: feed.resume.error) {
+                        await feed.loadResume(appState)
+                    }
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 14) {
+                            ForEach(resumeItems) { item in
+                                Button {
+                                    appState.play(item: item)
+                                } label: {
+                                    OSMResumeCard(
+                                        item: item,
+                                        backdropURL: appState.imageURL(for: item, type: "Backdrop", maxWidth: 640)
+                                            ?? appState.imageURL(for: item, type: "Primary", maxWidth: 480),
+                                        accent: appState.accentColor
+                                    )
+                                    .frame(width: 248)
+                                }
+                                .buttonStyle(.plain)
+                                .osmItemMenu(item, inResume: true)
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                    }
+                }
+            }
+        }
+
+        // My Libraries Strip
+        let libraries = feed.libraries.items
+        if feed.libraries.isUnknown || !libraries.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                sectionHeader(
+                    title: "我的媒体库",
+                    updateFailed: !libraries.isEmpty && feed.libraries.error != nil
+                ) { await feed.loadLibraries(appState) }
+                if libraries.isEmpty {
+                    HomeShelfPlaceholder(cardWidth: 176, aspectRatio: 16.0 / 9.0, hasCaption: false, error: feed.libraries.error) {
+                        await feed.loadLibraries(appState)
+                    }
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 12) {
+                            ForEach(libraries) { lib in
+                                NavigationLink(value: LibraryNavTarget(library: lib)) {
+                                    OSMLibraryCard(
+                                        library: lib,
+                                        imageURL: appState.imageURL(for: lib, type: "Primary", maxWidth: 480),
+                                        accent: appState.accentColor,
+                                        cornerRadius: 16
+                                    )
+                                    .frame(width: 176)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                    }
+                }
+            }
+        }
+
+        // Per-Library Latest Shelves
+        ForEach(feed.latestLibraries) { library in
+            let section = feed.latest[library.id] ?? HomeFeed.Section()
+            let items = section.items
+            if section.isUnknown || !items.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        sectionHeader(
+                            title: "最新 · \(library.name)",
+                            updateFailed: !items.isEmpty && section.error != nil
+                        ) { await feed.loadLatest(library.id, appState) }
+                        Spacer()
+                        NavigationLink(value: LibraryNavTarget(library: library)) {
+                            Text("全部")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(appState.accentColor)
+                        }
+                        .padding(.trailing, 18)
+                    }
+                    if items.isEmpty {
+                        HomeShelfPlaceholder(cardWidth: 124, aspectRatio: 2.0 / 3.0, error: section.error) {
+                            await feed.loadLatest(library.id, appState)
+                        }
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 13) {
+                                ForEach(items.map(appState.displayed)) { item in
+                                    NavigationLink(value: item) {
+                                        OSMPosterCard(
+                                            item: item,
+                                            imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                                            accent: appState.accentColor
+                                        )
+                                        .frame(width: 124)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .osmItemMenu(item)
+                                }
+                            }
+                            .padding(.horizontal, 18)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keeps its height while loading and after a failure, so the shelves below do not move.
+    @ViewBuilder
+    private var heroSection: some View {
+        if let heroItems = feed.heroItems {
+            if !heroItems.isEmpty {
+                heroCarousel(heroItems)
+                    .overlay(alignment: .topTrailing) {
+                        if feed.recommendations.error != nil {
+                            retryLabel { await feed.loadRecommendations(appState) }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .osmGlassPill()
+                                .padding(.trailing, 16)
+                                .safeAreaPadding(.top)
+                                .padding(.top, 70)
+                        }
+                    }
+            }
+        } else {
+            OSMTheme.surface
+                .frame(height: Self.heroHeight)
+                .overlay {
+                    if let error = feed.recommendations.error {
+                        HomeSectionFailure(message: error) { await feed.loadRecommendations(appState) }
+                    } else {
+                        ProgressView().tint(appState.accentColor)
+                    }
+                }
+        }
+    }
+
+    private func heroCarousel(_ heroItems: [OSMMediaItem]) -> some View {
         TabView(selection: $heroIndex) {
             ForEach(Array(heroItems.enumerated()), id: \.element.id) { idx, item in
                 ZStack(alignment: .bottom) {
                     Color.clear
-                        .frame(height: 460)
+                        .frame(height: Self.heroHeight)
                         .overlay {
-                            AsyncImage(url: appState.imageURL(for: item, type: "Backdrop", maxWidth: 1280)
+                            OSMRemoteImage(url: appState.imageURL(for: item, type: "Backdrop", maxWidth: 1280)
                                         ?? appState.imageURL(for: item, type: "Primary", maxWidth: 900)) { phase in
                                 if case .success(let image) = phase {
                                     image
@@ -273,10 +348,15 @@ struct HomeView: View {
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .automatic))
-        .frame(height: 460)
+        .frame(height: Self.heroHeight)
     }
 
-    private func sectionHeader(title: String, subtitle: String? = nil) -> some View {
+    private func sectionHeader(
+        title: String,
+        subtitle: String? = nil,
+        updateFailed: Bool,
+        retry: @escaping () async -> Void
+    ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title)
                 .font(.title3.weight(.bold))
@@ -286,42 +366,77 @@ struct HomeView: View {
                     .font(.caption)
                     .foregroundStyle(OSMTheme.textSecondary)
             }
+            if updateFailed {
+                retryLabel(retry)
+            }
         }
         .padding(.horizontal, 18)
     }
 
-    private func loadHomeData() async {
-        guard let api = appState.api else { return }
-        let sessionID = appState.sessionID
-        isLoading = true
-        errorMessage = nil
-        defer { isLoading = false }
-
-        do {
-            async let recTask = api.fetchPersonalRecommendations(limit: 6)
-            async let resumeTask = api.fetchResumeItems(limit: 16)
-            async let viewsTask = api.fetchLibraryViews()
-
-            let (recs, resumes, views) = try await (recTask, resumeTask, viewsTask)
-            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
-            self.heroItems = recs.isEmpty ? Array(resumes.prefix(5)) : recs
-            self.resumeItems = resumes
-            self.libraries = views
-
-            var sections: [(library: OSMMediaItem, items: [OSMMediaItem])] = []
-            for lib in views.prefix(6) where !["music", "boxsets", "photos"].contains(lib.collectionType?.lowercased() ?? "") {
-                guard !Task.isCancelled, appState.sessionID == sessionID else { return }
-                if let latest = try? await api.fetchLatestItems(parentId: lib.id, limit: 14), !latest.isEmpty {
-                    sections.append((lib, latest))
-                }
-            }
-            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
-            self.latestByLibrary = sections
-        } catch is CancellationError {
-            return
-        } catch {
-            guard appState.sessionID == sessionID else { return }
-            errorMessage = error.localizedDescription
+    /// Next to content that is still shown although refreshing it failed.
+    private func retryLabel(_ retry: @escaping () async -> Void) -> some View {
+        Button {
+            Task { await retry() }
+        } label: {
+            Label("更新失败，重试", systemImage: "arrow.clockwise")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(OSMTheme.crimson)
         }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Stands in for a shelf that has nothing to show yet, exactly as tall as its cards.
+private struct HomeShelfPlaceholder: View {
+    let cardWidth: CGFloat
+    let aspectRatio: CGFloat
+    var hasCaption = true
+    let error: String?
+    let retry: () async -> Void
+
+    var body: some View {
+        HStack(spacing: 13) {
+            ForEach(0..<8, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(OSMTheme.surface)
+                        .aspectRatio(aspectRatio, contentMode: .fit)
+                    if hasCaption {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(" ").font(.subheadline)
+                            Text(" ").font(.caption)
+                        }
+                    }
+                }
+                .frame(width: cardWidth)
+            }
+        }
+        .opacity(error == nil ? 1 : 0.35)
+        .padding(.horizontal, 18)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .accessibilityHidden(true)
+        .overlay {
+            if let error { HomeSectionFailure(message: error, retry: retry) }
+        }
+    }
+}
+
+private struct HomeSectionFailure: View {
+    let message: String
+    let retry: () async -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Label(message, systemImage: "wifi.exclamationmark")
+                .font(.footnote)
+                .foregroundStyle(OSMTheme.crimson)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+            Button("重试") { Task { await retry() } }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 24)
     }
 }

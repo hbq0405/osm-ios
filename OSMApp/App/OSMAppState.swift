@@ -76,7 +76,15 @@ public final class OSMAppState {
     public let preferencesStore: OSMPlaybackPreferencesStore
 
     public private(set) var isBootstrapping = true
-    public private(set) var activeSession: OSMActiveSession?
+    public private(set) var activeSession: OSMActiveSession? {
+        didSet {
+            guard activeSession?.id != oldValue?.id else { return }
+            OSMImagePipeline.scope = preferenceScope
+            pendingUserDataChanges = []
+            userDataChanges = []
+            actionNotice = nil
+        }
+    }
     public private(set) var savedAccounts: [OSMSavedAccount] = []
     public private(set) var savedServers: [OSMSavedServer] = []
 
@@ -98,7 +106,10 @@ public final class OSMAppState {
 
     public var selectedTab: OSMRootTab = .home
     public var searchPresented = false
-    public var activePlayback: OSMPlaybackLaunch?
+    /// The video being played, on the player page or in Picture in Picture.
+    public private(set) var videoPlayback: OSMVideoPlayback?
+    /// The video whose player page is open.
+    public var activePlayback: OSMVideoPlayback?
     public var activeWebBridge: OSMWebBridgeDestination?
     public var musicPlayerSheetPresented = false
     public var accountSwitcherPresented = false
@@ -107,6 +118,14 @@ public final class OSMAppState {
     public var addAccountSheetPresented = false
     public let musicPlayer = OSMMusicPlayerManager()
     public var homeRefreshRevision: Int = 0
+    /// Bumped once the server has committed a played / favorite / progress change.
+    public private(set) var userStateRevision: Int = 0
+    /// Changes confirmed by the server, in order, for screens to merge into their loaded items.
+    public private(set) var userDataChanges: [OSMUserDataChange] = []
+    /// Changes still in flight. Only overlaid while rendering, so a failure rolls back exactly.
+    private var pendingUserDataChanges: [OSMUserDataChange] = []
+    private var userDataTask: Task<Void, Never>?
+    public var actionNotice: String?
     public var authErrorMessage: String?
     public var lastServerEntry: String = ""
     public var rememberAccountDefault: Bool = true
@@ -348,7 +367,8 @@ public final class OSMAppState {
         musicPlayer.stop()
         sseTask?.cancel()
         sseTask = nil
-        activePlayback = nil
+        let closedVideo = videoPlayback
+        closeVideo()
         activeWebBridge = nil
         searchPresented = false
         musicPlayerSheetPresented = false
@@ -358,6 +378,8 @@ public final class OSMAppState {
 
         if let prevAPI = previousSession?.api {
             await prevAPI.setEndpointChangeHandler(nil)
+            // The token still has to be valid for the final position of a video that was playing.
+            await closedVideo?.session.reportsDelivered()
             await prevAPI.logout()
         }
         if let prevAccount = previousSession?.account {
@@ -376,14 +398,121 @@ public final class OSMAppState {
             musicPlayer.play(track: item, in: [item], appState: self)
             return
         }
-        if musicPlayer.isPlaying {
-            musicPlayer.pause()
-        }
-        activePlayback = OSMPlaybackLaunch(
-            item: item,
-            preferredSourceId: sourceId,
-            startFromBeginning: startFromBeginning
+        musicPlayer.yieldToVideo()
+        closeVideo()
+        let playback = OSMVideoPlayback(
+            launch: OSMPlaybackLaunch(item: item, preferredSourceId: sourceId, startFromBeginning: startFromBeginning),
+            appState: self
         )
+        videoPlayback = playback
+        activePlayback = playback
+    }
+
+    /// Ends the video together with its page and its Picture in Picture window. `only` limits that to one playback.
+    func closeVideo(_ only: OSMVideoPlayback? = nil) {
+        guard let playback = videoPlayback, only == nil || only === playback else { return }
+        videoPlayback = nil
+        activePlayback = nil
+        playback.close()
+    }
+
+    /// The player page cannot open over another sheet.
+    func dismissSheets() {
+        activeWebBridge = nil
+        musicPlayerSheetPresented = false
+        accountSwitcherPresented = false
+        addAccountSheetPresented = false
+    }
+
+    // MARK: - User State
+
+    public func displayed(_ item: OSMMediaItem) -> OSMMediaItem {
+        pendingUserDataChanges.reduce(item) { $0.applying($1) }
+    }
+
+    /// Items for the Continue Watching shelf, hiding those being removed or marked as played.
+    public func displayedResumeItems(_ items: [OSMMediaItem]) -> [OSMMediaItem] {
+        items.filter { item in
+            displayed(item).userData?.played != true
+                && !pendingUserDataChanges.contains(.init(itemId: item.id, action: .hiddenFromResume))
+        }
+    }
+
+    /// Shows the change immediately, then commits it to the server; on failure it is rolled back with a notice.
+    public func updateUserData(of item: OSMMediaItem, _ action: OSMUserDataChange.Action) {
+        guard let api, let sessionID else { return }
+        let change = OSMUserDataChange(itemId: item.id, action: action)
+        pendingUserDataChanges.append(change)
+        let previous = userDataTask
+        userDataTask = Task {
+            await previous?.value
+            guard self.sessionID == sessionID else { return }
+            var failure: Error?
+            do {
+                switch action {
+                case .played(let played): try await api.setPlayed(itemId: item.id, played: played)
+                case .favorite(let isFavorite): try await api.setFavorite(itemId: item.id, isFavorite: isFavorite)
+                case .hiddenFromResume: try await api.hideFromResume(itemId: item.id)
+                }
+            } catch {
+                failure = error
+            }
+            guard self.sessionID == sessionID else { return }
+            if let index = pendingUserDataChanges.firstIndex(of: change) {
+                pendingUserDataChanges.remove(at: index)
+            }
+            if let failure {
+                actionNotice = "「\(item.name)」操作失败，已恢复原状态：\(failure.localizedDescription)"
+            } else {
+                recordUserDataChange(change)
+            }
+        }
+    }
+
+    public func recordUserDataChange(_ change: OSMUserDataChange) {
+        userDataChanges.append(change)
+        userStateDidChange()
+    }
+
+    public func userStateDidChange() {
+        userStateRevision += 1
+        homeRefreshRevision += 1
+    }
+
+    /// "Play" from a poster: a series or season first asks the server which episode is next.
+    public func playNext(of item: OSMMediaItem) {
+        guard item.type == "Series" || item.type == "Season" else {
+            play(item: item)
+            return
+        }
+        guard let api, let sessionID else { return }
+        let season = item.type == "Season" ? item.id : nil
+        let seriesId = item.type == "Season" ? (item.seriesId ?? item.id) : item.id
+        Task {
+            do {
+                var target = (try? await api.fetchPlaybackTarget(seriesId: seriesId, seasonId: season)) ?? nil
+                // Same fallback as the detail page: an already watched or missing target means "first unwatched episode".
+                if target == nil || target?.userData?.played == true {
+                    var seasonId = season
+                    if seasonId == nil {
+                        seasonId = OSMSeriesPlayback.defaultSeasonId(target: nil, seasons: try await api.fetchSeasons(seriesId: seriesId))
+                    }
+                    if let seasonId {
+                        let episodes = try await api.fetchEpisodes(seriesId: seriesId, seasonId: seasonId).items.filter(\.isPlayable)
+                        target = episodes.first { $0.userData?.played != true } ?? target ?? episodes.first
+                    }
+                }
+                guard self.sessionID == sessionID else { return }
+                if let target, target.isPlayable {
+                    play(item: target)
+                } else {
+                    actionNotice = "「\(item.name)」暂无可播放的剧集"
+                }
+            } catch {
+                guard self.sessionID == sessionID else { return }
+                actionNotice = "无法获取「\(item.name)」的播放目标：\(error.localizedDescription)"
+            }
+        }
     }
 
     public func playMusic(track: OSMMediaItem, in tracks: [OSMMediaItem], mode: OSMMusicPlayMode? = nil) {
@@ -428,6 +557,16 @@ public final class OSMAppState {
             token: accessToken,
             item: item,
             type: type,
+            maxWidth: maxWidth
+        )
+    }
+
+    func personImageURL(for person: OSMPersonCredit, maxWidth: Int) -> URL? {
+        guard !resolvedBaseURL.isEmpty else { return nil }
+        return OSMPlaybackAddressResolver.personImageURL(
+            serverBaseURL: resolvedBaseURL,
+            token: accessToken,
+            person: person,
             maxWidth: maxWidth
         )
     }
@@ -512,7 +651,7 @@ public final class OSMAppState {
         musicPlayer.stop()
         sseTask?.cancel()
         sseTask = nil
-        activePlayback = nil
+        closeVideo()
         activeWebBridge = nil
         searchPresented = false
         musicPlayerSheetPresented = false
@@ -551,7 +690,6 @@ public final class OSMAppState {
         }
 
         skipMode = await preferencesStore.skipMode(scope: preferenceScope)
-        homeRefreshRevision += 1
 
         await refreshAppearance(for: boundSessionId)
         startHomeEventsSSE(for: boundSessionId)
@@ -592,7 +730,7 @@ public final class OSMAppState {
                     await self.sessionStore.clearToken(for: accountId)
                     guard self.activeSession?.id == expectedSessionId else { break }
                     self.musicPlayer.stop()
-                    self.activePlayback = nil
+                    self.closeVideo()
                     self.activeWebBridge = nil
                     self.searchPresented = false
                     self.musicPlayerSheetPresented = false

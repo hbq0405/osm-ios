@@ -39,13 +39,22 @@ public struct OSMPreferenceScope: Sendable, Hashable, Codable {
 /// - Skip intro/commercial/credits behavior
 /// - `etkn-tv`-style per-series-season **audio track ordinal lock** (remembers "Nth audio track"
 ///   per season across episodes and restarts without trusting inconsistent language tags/indices)
-/// - Per-library sort memory
+/// - Playback speed, subtitle size, and the subtitle picked per series (or movie)
+/// - Danmaku switch and looks
+/// - Per-library sort and filter memory
 /// - Per-account search history
 public actor OSMPlaybackPreferencesStore {
     private let defaults: UserDefaults
     private let skipModeKey = "osm.ios.pref.skipMode.v1"
     private let audioOrdinalMapKey = "osm.ios.pref.seasonAudioOrdinal.v1"
+    private let playbackRateKey = "osm.ios.pref.playbackRate.v1"
+    private let subtitleScaleKey = "osm.ios.pref.subtitleScale.v1"
+    private let usesOriginalSubtitleStyleKey = "osm.ios.pref.usesOriginalSubtitleStyle.v1"
+    private let subtitleChoiceMapKey = "osm.ios.pref.subtitleChoice.v1"
+    private let danmakuSettingsKey = "osm.ios.pref.danmakuSettings.v1"
+    private let danmakuSwitchKey = "osm.ios.pref.danmakuSwitch.v1"
     private let librarySortMapKey = "osm.ios.pref.librarySort.v1"
+    private let libraryFilterMapKey = "osm.ios.pref.libraryFilter.v1"
     private let searchHistoryKey = "osm.ios.pref.searchHistory.v1"
 
     public init(suiteName: String? = nil) {
@@ -71,6 +80,67 @@ public actor OSMPlaybackPreferencesStore {
 
     public func setSkipMode(_ mode: OSMSkipMode, scope: OSMPreferenceScope = .global) {
         defaults.set(mode.rawValue, forKey: storageKey(skipModeKey, scope: scope))
+    }
+
+    // MARK: - Playback Speed & Subtitles
+
+    public func playbackRate(scope: OSMPreferenceScope = .global) -> Float {
+        defaults.object(forKey: storageKey(playbackRateKey, scope: scope)) as? Float ?? 1
+    }
+
+    public func setPlaybackRate(_ rate: Float, scope: OSMPreferenceScope = .global) {
+        defaults.set(rate, forKey: storageKey(playbackRateKey, scope: scope))
+    }
+
+    public func subtitleScale(scope: OSMPreferenceScope = .global) -> Double {
+        defaults.object(forKey: storageKey(subtitleScaleKey, scope: scope)) as? Double ?? 1
+    }
+
+    public func setSubtitleScale(_ scale: Double, scope: OSMPreferenceScope = .global) {
+        defaults.set(scale, forKey: storageKey(subtitleScaleKey, scope: scope))
+    }
+
+    /// Whether ASS subtitles look the way their author made them.
+    public func usesOriginalSubtitleStyle(scope: OSMPreferenceScope = .global) -> Bool {
+        defaults.object(forKey: storageKey(usesOriginalSubtitleStyleKey, scope: scope)) as? Bool ?? true
+    }
+
+    public func setUsesOriginalSubtitleStyle(_ usesOriginal: Bool, scope: OSMPreferenceScope = .global) {
+        defaults.set(usesOriginal, forKey: storageKey(usesOriginalSubtitleStyleKey, scope: scope))
+    }
+
+    /// `titleId` is the series for episodes, otherwise the item itself.
+    public func subtitleChoice(titleId: String, scope: OSMPreferenceScope = .global) -> OSMSubtitleChoice? {
+        subtitleChoices(scope: scope)[titleId]
+    }
+
+    public func setSubtitleChoice(_ choice: OSMSubtitleChoice, titleId: String, scope: OSMPreferenceScope = .global) {
+        var map = subtitleChoices(scope: scope)
+        map[titleId] = choice
+        saveCodable(map, forKey: storageKey(subtitleChoiceMapKey, scope: scope))
+    }
+
+    private func subtitleChoices(scope: OSMPreferenceScope) -> [String: OSMSubtitleChoice] {
+        defaults.data(forKey: storageKey(subtitleChoiceMapKey, scope: scope))
+            .flatMap { try? JSONDecoder().decode([String: OSMSubtitleChoice].self, from: $0) } ?? [:]
+    }
+
+    // MARK: - Danmaku
+
+    public func danmakuSettings(scope: OSMPreferenceScope = .global) -> OSMDanmakuSettings {
+        loadCodable(forKey: storageKey(danmakuSettingsKey, scope: scope)) ?? OSMDanmakuSettings()
+    }
+
+    public func setDanmakuSettings(_ settings: OSMDanmakuSettings, scope: OSMPreferenceScope = .global) {
+        saveCodable(settings, forKey: storageKey(danmakuSettingsKey, scope: scope))
+    }
+
+    public func danmakuSwitch(scope: OSMPreferenceScope = .global) -> OSMDanmakuSwitch {
+        loadCodable(forKey: storageKey(danmakuSwitchKey, scope: scope)) ?? OSMDanmakuSwitch()
+    }
+
+    public func setDanmakuSwitch(_ value: OSMDanmakuSwitch, scope: OSMPreferenceScope = .global) {
+        saveCodable(value, forKey: storageKey(danmakuSwitchKey, scope: scope))
     }
 
     // MARK: - Per-Season Audio Track Ordinal Lock (from `etkn-tv`)
@@ -172,6 +242,22 @@ public actor OSMPlaybackPreferencesStore {
         saveCodable(map, forKey: key)
     }
 
+    // MARK: - Per-Library Filter Persistence
+
+    public func libraryFilter(for libraryId: String, scope: OSMPreferenceScope = .global) -> OSMLibraryFilter {
+        libraryFilters(scope: scope)[libraryId] ?? OSMLibraryFilter()
+    }
+
+    public func setLibraryFilter(_ filter: OSMLibraryFilter, for libraryId: String, scope: OSMPreferenceScope = .global) {
+        var map = libraryFilters(scope: scope)
+        map[libraryId] = filter.activeCount > 0 ? filter : nil
+        saveCodable(map, forKey: storageKey(libraryFilterMapKey, scope: scope))
+    }
+
+    private func libraryFilters(scope: OSMPreferenceScope) -> [String: OSMLibraryFilter] {
+        loadCodable(forKey: storageKey(libraryFilterMapKey, scope: scope)) ?? [:]
+    }
+
     // MARK: - Search History
 
     public func searchHistory(scope: OSMPreferenceScope = .global) -> [String] {
@@ -197,6 +283,10 @@ public actor OSMPlaybackPreferencesStore {
             return [:]
         }
         return decoded
+    }
+
+    private func loadCodable<T: Decodable>(forKey key: String) -> T? {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
     }
 
     private func saveCodable<T: Encodable>(_ value: T, forKey key: String) {

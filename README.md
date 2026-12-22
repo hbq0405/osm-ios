@@ -12,7 +12,10 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
   - 统一客户端 `User-Agent` 供 115 302 直链兼容；AetherEngine 在 302 跨源跳转时剥离鉴权头并保留 `User-Agent`。音乐播放使用系统 `AVPlayer`（独立于 Aether 管线，不支持的封装/编码自动回落服务端 FLAC 转码）。
 - **OSM 专属播控能力**：
   - 片头 / 广告贴片 / 下集预告 / 片尾彩色进度区间与一键/自动跳过
-  - 内置 Canvas 弹幕渲染层、字幕时间偏移与字号调节、长按 2× 倍速
+  - 弹幕（DanmakuKit，锁定 `1.6.0`）：字号、透明度、密度、显示区域与速度可调，开关与服务端同步
+  - ASS/SSA 特效字幕（libass，经 swift-ass-renderer `1.3.3`）：内嵌与外挂均按原始字体、颜色、位置和特效显示，内置思源黑体补缺字，可关闭
+  - 字幕时间偏移与字号调节、长按 2× 倍速
+  - 画中画（切后台自动进入，换集不关窗）、锁屏与控制中心控制、AirPlay 投屏
   - 实时解码诊断 HUD（未检出前显示「待检测」，如实区分硬解 / 软解）
   - 分季「第 N 音轨序号锁定」（按账号与服务器分区持久化，与 `etkn-tv` 对齐）
   - 播放开始 / 进度心跳 / 停止上报（会话同步消费，避免重复或错配）
@@ -21,6 +24,7 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
 - **OSM 翡翠玻璃美学**：深石墨暗底 + OSM 翡翠松石绿强调色，支持跟随服务端主题色与 OLED 纯黑模式。
 - **iPhone**：4 + 1 悬浮玻璃胶囊底栏 + 右侧独立圆形全局搜索入口。
 - **iPad**：原生 `NavigationSplitView` 侧栏工作台 + 自适应多列网格。
+- **图片缓存 — Nuke（锁定 `13.0.6`）**：海报、剧照、照片与头像走独立磁盘缓存并按显示尺寸缩小解码；缓存键不含令牌与主机端口，按 `(服务器, 用户)` 隔离。
 
 ### 3. OSM 协议、安全与多账号隔离（`OSMCore`）
 - **默认 HTTPS 与同源凭证策略**：登录页默认启用 HTTPS（仍可显式关闭以连接受信任局域网 HTTP，并附明文传输提示）；认证、常规 API、SSE 与浏览器会话签发统一禁止跨源/降级自动重定向。
@@ -44,13 +48,13 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
 ├── OSMApp/                      # SwiftUI 主应用（首页、媒体库、音乐、照片、详情、播放器、管理）
 ├── scripts/
 │   └── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）
-└── .github/workflows/ci.yml     # 单元测试、脚本校验与 iOS Release Archive 验收 CI
+└── .github/workflows/ci.yml     # 单元测试、脚本校验、iOS Release Archive 验收与发布 CI
 ```
 
 ## 本地构建与测试
 
 ### 环境要求
-- **编译工具链**：macOS + **Xcode 16.3+**（Swift 6.1+ 工具链，因 `AetherEngine 7.84.0` 要求 `swift-tools-version: 6.1`；本仓库已通过 **Xcode 27.3** 与 **XcodeGen 2.49.1** 验证）
+- **编译工具链**：macOS + **Xcode 26.0+**（Swift 6.2+ 工具链，因 `swift-ass-renderer 1.3.3` 要求 `swift-tools-version: 6.2`；本仓库已通过 **Xcode 27.3** 与 **XcodeGen 2.49.1** 验证）
 - **运行部署目标**：iOS / iPadOS **17.4+**（与编译所需 Xcode 版本独立）
 - **工程生成工具**：[XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
 - **ATS 说明**：为兼容自建局域网/公网 IP 的 HTTP 媒体服务与部分第三方直链，工程保留了 `NSAllowsArbitraryLoads`，由客户端协议层默认 HTTPS 与严格重定向校验保障登录与接口凭证安全。
@@ -74,6 +78,12 @@ open OSM.xcodeproj
 
 # 如本机空间有限，可指定外部目录存放 SPM 缓存、Archive 与 .ipa：
 OSM_IOS_BUILD_ROOT=/path/to/external/osm-ios ./scripts/build-ipa.sh
+```
+
+### 发布版本
+先修改 `project.yml` 的 `MARKETING_VERSION` 与 `OSMClientIdentity` 的默认 `appVersion` 并合并到 `main`，再推送同名标签（如 `v0.2.0`），GitHub Actions 会编译未签名 `.ipa` 并发布到 Releases：
+```bash
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
 ## 许可与第三方开源声明

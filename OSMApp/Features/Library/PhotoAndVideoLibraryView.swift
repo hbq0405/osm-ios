@@ -135,10 +135,10 @@ struct PhotoAndVideoLibraryView: View {
             await reload(reset: true)
         }
         .task {
-            triggerReload(reset: true)
+            if items.isEmpty, !isLoading { triggerReload(reset: true) }
         }
-        .onDisappear {
-            loadTask?.cancel()
+        .onUserDataChange { change in
+            items = items.map { $0.applying(change) }
         }
     }
 
@@ -305,7 +305,7 @@ struct PhotoAndVideoLibraryView: View {
                     .padding(.horizontal, 18)
             }
             LazyVGrid(columns: videoColumns, spacing: 14) {
-                ForEach(videoItems) { item in
+                ForEach(videoItems.map(appState.displayed)) { item in
                     Group {
                         if item.type == "Series" {
                             NavigationLink(value: item) {
@@ -326,13 +326,9 @@ struct PhotoAndVideoLibraryView: View {
                                 homeVideoCard(item)
                             }
                             .buttonStyle(.plain)
-                            .contextMenu {
-                                NavigationLink(value: item) {
-                                    Label("查看详情", systemImage: "info.circle")
-                                }
-                            }
                         }
                     }
+                    .osmItemMenu(item)
                     .onAppear {
                         triggerPaginationIfNeeded(for: item)
                     }
@@ -580,7 +576,7 @@ private struct ZoomablePhotoPage: View {
 
     var body: some View {
         GeometryReader { geo in
-            AsyncImage(url: url) { phase in
+            OSMRemoteImage(url: url, decoding: .zoomable) { phase in
                 switch phase {
                 case .success(let image):
                     image

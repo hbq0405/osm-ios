@@ -1,5 +1,5 @@
 {
-  "originHash" : "cad9b4da755f34ba5be716ed0078d4edfd67990a0a97dbf77ae09541c7328a62",
+  "originHash" : "6f41c0705c8231710ff4080babecc336100f726424d777d8838bf6e90297d39a",
   "pins" : [
     {
       "identity" : "aetherengine",
@@ -8,6 +8,24 @@
       "state" : {
         "revision" : "da31ca6ab0286ae2363c6a53b728f7379e81bd76",
         "version" : "7.84.0"
+      }
+    },
+    {
+      "identity" : "combine-schedulers",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pointfreeco/combine-schedulers",
+      "state" : {
+        "revision" : "114354e8c1667a2edc4993700fb9fa4f90157b56",
+        "version" : "1.2.2"
+      }
+    },
+    {
+      "identity" : "danmakukit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/qyz777/DanmakuKit",
+      "state" : {
+        "revision" : "ea0f2b6235f97f2747e7ccfb002455e89354c25f",
+        "version" : "1.6.0"
       }
     },
     {
@@ -29,12 +47,57 @@
       }
     },
     {
+      "identity" : "nuke",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/kean/Nuke.git",
+      "state" : {
+        "revision" : "63a8fcbd6621340a2410bc3e9575ac97058615f4",
+        "version" : "13.0.6"
+      }
+    },
+    {
       "identity" : "smbclient",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/kishikawakatsumi/SMBClient",
       "state" : {
         "revision" : "e636c2b2458930770932a36d311ec9d478575b90",
         "version" : "0.3.1"
+      }
+    },
+    {
+      "identity" : "swift-ass-renderer",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/mihai8804858/swift-ass-renderer",
+      "state" : {
+        "revision" : "3f1fb6feb236e7f7f584e94c649db02283de7487",
+        "version" : "1.3.3"
+      }
+    },
+    {
+      "identity" : "swift-concurrency-extras",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pointfreeco/swift-concurrency-extras",
+      "state" : {
+        "revision" : "8a4260f7373493435bd21194585c95b72bfdd401",
+        "version" : "1.4.3"
+      }
+    },
+    {
+      "identity" : "swift-issue-reporting",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pointfreeco/swift-issue-reporting",
+      "state" : {
+        "revision" : "b23bb4493c439d3e05152bc167014235ba3d47fc",
+        "version" : "2.1.2"
+      }
+    },
+    {
+      "identity" : "swift-libass",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/mihai8804858/swift-libass",
+      "state" : {
+        "revision" : "59ebafb826f1909c018bc1df10e16af3dc3ea1b7",
+        "version" : "1.5.0"
       }
     }
   ],

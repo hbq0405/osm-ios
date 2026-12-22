@@ -189,10 +189,7 @@ struct OSMPhotosLibraryView: View {
             await loadCurrentTab(reset: true)
         }
         .task {
-            triggerTabLoad(reset: true)
-        }
-        .onDisappear {
-            loadTask?.cancel()
+            if isCurrentTabEmpty, !isLoading { triggerTabLoad(reset: true) }
         }
     }
 
@@ -447,7 +444,7 @@ struct OSMPhotosLibraryView: View {
                             VStack(spacing: 8) {
                                 let thumbURL = person.coverFaceId.flatMap { appState.photoFaceThumbURL(faceId: $0) }
                                     ?? person.coverAssetId.flatMap { appState.photoImageURL(photoId: $0, size: .small) }
-                                AsyncImage(url: thumbURL, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
+                                OSMRemoteImage(url: thumbURL, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
                                     if case .success(let image) = phase {
                                         image.resizable().scaledToFill()
                                     } else {
@@ -651,6 +648,7 @@ struct OSMPhotosLibraryView: View {
             }
             totalPhotos = page.total
             hasMore = photos.count < page.total && !page.items.isEmpty
+            OSMImagePipeline.prefetch(page.items.map { appState.photoImageURL(photoId: $0.id, size: .small) })
         } catch is CancellationError {
             return
         } catch {
@@ -669,7 +667,7 @@ private struct OSMPhotoGridCell: View {
         Color.clear
             .aspectRatio(aspectRatio, contentMode: .fit)
             .overlay {
-                AsyncImage(url: url, transaction: Transaction(animation: .easeOut(duration: 0.18))) { phase in
+                OSMRemoteImage(url: url, transaction: Transaction(animation: .easeOut(duration: 0.18))) { phase in
                     switch phase {
                     case .success(let image):
                         image.resizable().scaledToFill()
@@ -1032,7 +1030,7 @@ private struct OSMPhotoZoomablePage: View {
 
     var body: some View {
         GeometryReader { geo in
-            AsyncImage(url: url) { phase in
+            OSMRemoteImage(url: url, decoding: .zoomable) { phase in
                 switch phase {
                 case .success(let image):
                     image

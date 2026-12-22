@@ -46,7 +46,7 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d "/Applications/Xcode.app/Contents/Developer"
 fi
 
 if ! command -v xcodebuild >/dev/null 2>&1 || ! xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
-  echo "[ERROR] 未检测到完整的 Xcode.app 或 iphoneos SDK。请先安装 Xcode（16.3+ / Swift 6.1+）并安装 iOS 平台组件。" >&2
+  echo "[ERROR] 未检测到完整的 Xcode.app 或 iphoneos SDK。请先安装 Xcode（26.0+ / Swift 6.2+）并安装 iOS 平台组件。" >&2
   exit 1
 fi
 

@@ -1,29 +1,44 @@
+import AVKit
 import OSMCore
 import OSMDesignSystem
 import OSMPlayer
 import SwiftUI
-#if os(iOS)
 import UIKit
-#endif
 
 struct OSMFullScreenPlayerView: View {
     @Environment(OSMAppState.self) private var appState
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
-    let launch: OSMPlaybackLaunch
+    let playback: OSMVideoPlayback
 
-    @State private var session = OSMPlayerSession()
+    @State private var scrub: OSMPlayerScrub
     @State private var controlsVisible = true
     @State private var hideControlsTask: Task<Void, Never>?
-    @State private var openTask: Task<Void, Never>?
+    @State private var isLocked = false
     @State private var showStatsHUD = false
     @State private var showTrackSheet = false
-    @State private var isScrubbing = false
-    @State private var scrubPosition: TimeInterval = 0
+    @State private var showEpisodeSheet = false
+    @State private var showDanmakuSheet = false
+    /// Tells why no danmaku appear, for a moment after they have been switched on.
+    @State private var explainsDanmaku = false
     @State private var isLongPressSpeedBoost = false
-    @State private var preBoostRate: Float = 1.0
+    @State private var seekFeedback: SeekFeedback?
+    @State private var levelFeedback: LevelFeedback?
     @State private var isCompactWidth = true
+    @State private var bottomInset: CGFloat = 0
+    @State private var screenSize: CGSize = .zero
 
+    private struct SeekFeedback: Equatable {
+        let forward: Bool
+        let taps: Int
+    }
+
+    private struct LevelFeedback: Equatable {
+        let level: OSMPlayerGestureEvent.Level
+        let value: Double
+    }
+
+    private static let seekStep: TimeInterval = 10
     private let speedChoices: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private let subtitleScaleChoices: [(label: String, value: Double)] = [
         ("75%", 0.75),
@@ -32,67 +47,68 @@ struct OSMFullScreenPlayerView: View {
         ("150%", 1.5)
     ]
 
+    init(playback: OSMVideoPlayback) {
+        self.playback = playback
+        _scrub = State(initialValue: OSMPlayerScrub(session: playback.session))
+    }
+
+    private var session: OSMPlayerSession { playback.session }
+    private var zoom: OSMVideoZoom { playback.zoom }
+    private var item: OSMMediaItem { session.item ?? playback.launch.item }
+    private var showsControls: Bool { controlsVisible && !isLocked }
+    /// The progress bar also shows while dragging across the picture with the controls hidden.
+    private var showsBottomBar: Bool { showsControls || scrub.isActive }
+    private var showsTransport: Bool {
+        if case .failed = session.status { return false }
+        return showsControls && !scrub.isActive && session.status != .ended
+    }
+    /// Height of the progress bar and the buttons around it, above the safe area.
+    private var bottomBarHeight: CGFloat { isCompactWidth ? 173 : 109 }
+    /// Distance of text subtitles from the bottom of the screen. While dragging in a wide window they take the place of the
+    /// hidden buttons below the progress bar, because the preview is above it.
+    private var subtitleBottom: CGFloat { max(24, coveredBottom) }
+    private var coveredBottom: CGFloat {
+        guard showsBottomBar, isCompactWidth || !scrub.isActive else { return 0 }
+        return bottomBarHeight + bottomInset
+    }
+    /// Distance of the skip button or the up-next card from the safe area, clear of text subtitles.
+    private func promptBottom(height: CGFloat) -> CGFloat {
+        let preferred = showsBottomBar ? bottomBarHeight : 38
+        guard session.activeSubtitleTrackId != nil || session.isSubtitleTranslationActive else { return preferred }
+        let strip = OSMSubtitleStrip(
+            container: screenSize,
+            picture: OSMVideoZoomGeometry(container: screenSize, video: session.videoPresentationSize).fitted,
+            bottomPadding: subtitleBottom,
+            scale: session.subtitleScale
+        )
+        return strip.clearance(height: height, preferred: preferred + bottomInset) - bottomInset
+    }
+
+    // The playback clock ticks about ten times a second: only leaf views may read `session.currentTime`.
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
             // Active Hardware Video Render Surface (AetherEngine)
             if let aether = session.aetherBackend {
-                OSMAetherVideoSurface(backend: aether)
+                OSMAetherVideoSurface(backend: aether, zoom: zoom, videoSize: session.videoPresentationSize)
                     .ignoresSafeArea()
             }
 
             // Subtitle Overlay Layer (embedded/external text, PGS bitmap, and live subtitle translation)
-            OSMSubtitleOverlayView(
-                cues: session.displayedSubtitleCues,
-                currentTime: session.currentTime,
-                offsetSeconds: session.subtitleOffsetSeconds,
-                scale: session.subtitleScale,
-                bottomPadding: controlsVisible ? 116 : 24,
-                videoSize: session.videoPresentationSize
+            OSMPlayerSubtitleLayer(
+                session: session, zoom: zoom, bottomPadding: subtitleBottom, coveredBottom: coveredBottom
             )
 
             // Danmaku Overlay Layer
-            OSMDanmakuOverlayView(
-                comments: session.danmakuComments,
-                currentTime: session.currentTime,
-                isPaused: !session.status.isPlaying,
-                config: session.danmakuConfig
-            )
-            .ignoresSafeArea()
+            OSMPlayerDanmakuLayer(session: session, isSpeedBoosted: isLongPressSpeedBoost)
+                .ignoresSafeArea()
 
             // Gesture Capture Layer
-            OSMPlayerGestureOverlay(
-                onSingleTap: {
-                    if controlsVisible {
-                        hideControlsTask?.cancel()
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            controlsVisible = false
-                        }
-                    } else {
-                        revealControls()
-                    }
-                },
-                onDoubleTap: {
-                    session.togglePlayPause()
-                    revealControls()
-                },
-                onLongPressChanged: { active in
-                    if active {
-                        guard session.status.isPlaying, !isScrubbing, !isLongPressSpeedBoost else { return }
-                        preBoostRate = session.playbackRate
-                        isLongPressSpeedBoost = true
-                        session.setRate(2.0)
-                        #if os(iOS)
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        #endif
-                    } else if isLongPressSpeedBoost {
-                        isLongPressSpeedBoost = false
-                        session.setRate(preBoostRate)
-                    }
-                }
-            )
-            .ignoresSafeArea()
+            OSMPlayerGestureOverlay(zoom: zoom, isLocked: isLocked, onEvent: handleGesture)
+                .ignoresSafeArea()
+
+            gestureFeedback
 
             // Long-press 2x speed indicator
             if isLongPressSpeedBoost {
@@ -108,38 +124,6 @@ struct OSMFullScreenPlayerView: View {
                 }
             }
 
-            // Center Loading / Error States
-            if session.status.isBusy {
-                VStack(spacing: 12) {
-                    ProgressView().controlSize(.large).tint(appState.accentColor)
-                    Text("正在加载视频…")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.88))
-                }
-                .padding(20)
-                .osmGlassCard(cornerRadius: 18)
-            } else if case .failed(let message) = session.status {
-                VStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.largeTitle)
-                        .foregroundStyle(OSMTheme.amber)
-                    Text("播放失败")
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(.white)
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
-                        .multilineTextAlignment(.center)
-                    Button("重试") {
-                        startOpenPlayback()
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                .padding(22)
-                .frame(maxWidth: 340)
-                .osmGlassCard(cornerRadius: 20)
-            }
-
             // Stats Overlay (Hardware Decode Verification HUD)
             if showStatsHUD {
                 VStack {
@@ -147,41 +131,16 @@ struct OSMFullScreenPlayerView: View {
                         statsCard
                         Spacer()
                     }
-                    .padding(.top, isCompactWidth && controlsVisible ? 128 : 74)
+                    .padding(.top, isCompactWidth && showsControls ? 112 : 74)
                     .padding(.horizontal, 20)
                     Spacer()
                 }
-            }
-
-            // Skip Intro / Commercial / Credits Floating CTA Pill
-            if let skipRegion = session.activeSkipRegion {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        Button {
-                            Task { await session.skipActiveSegment() }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "forward.end.fill")
-                                Text(skipRegion.actionLabel)
-                                    .fontWeight(.bold)
-                            }
-                            .font(.subheadline)
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(appState.accentColor, in: Capsule())
-                            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
-                        }
-                        .padding(.trailing, 24)
-                        .padding(.bottom, controlsVisible ? 124 : 38)
-                    }
-                }
+                .allowsHitTesting(false)
             }
 
             // Skip / Subtitle Translation Notice Toast
-            if let toast = session.skipToastMessage ?? session.subtitleTranslationNotice {
+            if let toast = session.skipToastMessage ?? session.subtitleTranslationNotice
+                ?? (explainsDanmaku ? session.danmaku.absence?.message : nil) {
                 VStack {
                     HStack(spacing: 6) {
                         if session.skipToastMessage == nil && session.isSubtitleTranslationActive {
@@ -196,84 +155,211 @@ struct OSMFullScreenPlayerView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
                     .osmGlassPill(tint: appState.accentColor)
-                    .padding(.top, isCompactWidth && controlsVisible ? 118 : 64)
+                    .padding(.top, isCompactWidth && showsControls ? 118 : 64)
                     Spacer()
                 }
+                .allowsHitTesting(false)
             }
 
-            // Full-Screen Controls Overlay
-            if controlsVisible {
-                controlsOverlay
-                    .transition(.opacity)
+            // Full-screen controls. Hidden instead of removed, so that an open menu survives the auto-hide.
+            controlsOverlay
+            airPlayNotice
+            centerStage
+            skipOrUpNext
+
+            if isLocked, controlsVisible {
+                unlockButton
             }
         }
-        .statusBarHidden(!controlsVisible)
-        .persistentSystemOverlays(controlsVisible ? .automatic : .hidden)
+        // Exactly as large as the screen, however wide the controls are. Otherwise the wide layout would keep itself alive
+        // after turning back to portrait, with the close button off screen.
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .statusBarHidden(!showsControls)
+        .persistentSystemOverlays(showsControls ? .automatic : .hidden)
         .onGeometryChange(for: Bool.self) { proxy in
             proxy.size.width < 560
         } action: { compact in
             isCompactWidth = compact
+        }
+        .onGeometryChange(for: CGFloat.self, of: \.safeAreaInsets.bottom) { bottomInset = $0 }
+        .onGeometryChange(for: CGSize.self) { proxy in
+            let insets = proxy.safeAreaInsets
+            return CGSize(
+                width: proxy.size.width + insets.leading + insets.trailing,
+                height: proxy.size.height + insets.top + insets.bottom
+            )
+        } action: { screenSize = $0 }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            session.restoreAfterBackground()
+            // Opened by leaving the app; the page shows the picture again.
+            playback.pictureInPicture?.stop()
         }
         .sheet(isPresented: $showTrackSheet) {
             trackAndSubtitleSheet
                 .presentationDetents([.medium, .large])
                 .presentationBackground(.ultraThinMaterial)
         }
+        .sheet(isPresented: $showEpisodeSheet) {
+            OSMEpisodePickerSheet(current: item, onSelect: session.play)
+                .environment(appState)
+                .presentationDetents([.medium, .large])
+                .presentationBackground(.ultraThinMaterial)
+        }
+        .sheet(isPresented: $showDanmakuSheet) {
+            OSMDanmakuSettingsSheet(danmaku: session.danmaku)
+                .presentationDetents([.medium, .large])
+                .presentationBackground(.ultraThinMaterial)
+        }
+        .task(id: explainsDanmaku) {
+            guard explainsDanmaku else { return }
+            try? await Task.sleep(for: .seconds(6))
+            explainsDanmaku = false
+        }
         .task {
-            startOpenPlayback()
+            playback.startIfNeeded()
             scheduleAutoHide()
+        }
+        .onChange(of: session.status) { _, status in
+            switch status {
+            case .playing: scheduleAutoHide()
+            case .ended, .failed:
+                isLocked = false
+                revealControls()
+            default: break
+            }
+        }
+        .onChange(of: session.item?.id) { _, _ in
+            // A drag or a held finger belongs to the episode it started in.
+            scrub.cancel()
+            isLongPressSpeedBoost = false
+        }
+        .onChange(of: scrub.isActive) { _, active in
+            if active { hideControlsTask?.cancel() } else { scheduleAutoHide() }
         }
         .onDisappear {
             hideControlsTask?.cancel()
-            openTask?.cancel()
-            openTask = nil
-            if isLongPressSpeedBoost {
-                isLongPressSpeedBoost = false
-                session.setRate(preBoostRate)
-            }
-            session.stopAndReportNonBlocking()
+            playback.pageDidClose()
+            OSMOrientation.endForcedLandscape()
         }
     }
 
+    // MARK: - Gestures
+
+    private func handleGesture(_ event: OSMPlayerGestureEvent) {
+        switch event {
+        case .singleTap:
+            if controlsVisible {
+                hideControlsTask?.cancel()
+                withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = false }
+            } else {
+                revealControls()
+            }
+        case .togglePlayback:
+            session.togglePlayPause()
+            revealControls()
+        case .seek(let forward, let taps):
+            Task { await session.seekRelative(forward ? Self.seekStep : -Self.seekStep) }
+            withAnimation(.easeOut(duration: 0.12)) { seekFeedback = SeekFeedback(forward: forward, taps: taps) }
+        case .speedBoost(let active):
+            if active {
+                guard session.status.isPlaying, !scrub.isActive else { return }
+                isLongPressSpeedBoost = true
+                session.setSpeedBoost(true)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else if isLongPressSpeedBoost {
+                isLongPressSpeedBoost = false
+                session.setSpeedBoost(false)
+            }
+        case .scrub(let phase, let offset):
+            switch phase {
+            case .began:
+                guard session.status == .playing || session.status == .paused || session.status == .buffering else { return }
+                scrub.begin()
+            case .moved: scrub.move(byScreenFraction: offset)
+            case .ended:
+                scrub.move(byScreenFraction: offset)
+                scrub.commit()
+            case .cancelled: scrub.cancel()
+            }
+        case .level(let level, let value):
+            levelFeedback = LevelFeedback(level: level, value: value)
+        case .levelEnded:
+            withAnimation(.easeOut(duration: 0.3)) { levelFeedback = nil }
+        }
+    }
+
+    @ViewBuilder
+    private var gestureFeedback: some View {
+        if let seekFeedback {
+            HStack {
+                if seekFeedback.forward { Spacer() }
+                VStack(spacing: 6) {
+                    Image(systemName: seekFeedback.forward ? "forward.fill" : "backward.fill").font(.title2)
+                    Text("\(seekFeedback.taps * Int(Self.seekStep)) 秒").font(.headline.monospacedDigit())
+                }
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.7), radius: 6)
+                .frame(width: 110)
+                .padding(.horizontal, isCompactWidth ? 8 : 60)
+                if !seekFeedback.forward { Spacer() }
+            }
+            .allowsHitTesting(false)
+            .transition(.opacity)
+            .task(id: seekFeedback) {
+                try? await Task.sleep(for: .seconds(OSMPlayerTapInterpreter.streakInterval))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.25)) { self.seekFeedback = nil }
+            }
+        }
+        if let levelFeedback {
+            VStack {
+                HStack(spacing: 10) {
+                    Image(systemName: levelFeedback.level == .brightness ? "sun.max.fill" : "speaker.wave.2.fill")
+                    ProgressView(value: levelFeedback.value)
+                        .tint(.white)
+                        .frame(width: 130)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.black.opacity(0.55), in: Capsule())
+                .padding(.top, 64)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
+    // MARK: - Controls
+
     private var controlsOverlay: some View {
-        VStack {
-            // Top Bar (adaptive: two clean rows in narrow portrait, single sleek row in landscape)
+        VStack(spacing: 0) {
+            // Top Bar (adaptive: the title gets its own row in narrow portrait)
             Group {
                 if isCompactWidth {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
                             closePlayerButton
                             Spacer(minLength: 8)
-                            danmakuToggleButton
-                            statsToggleButton
+                            outputButtons
+                            topActions
                         }
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(displayTitle)
-                                .font(.headline.weight(.bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            diagnosticsMetaRow
+                        HStack(spacing: 10) {
+                            titleText.padding(.horizontal, 2)
+                            Spacer(minLength: 8)
+                            // No room for it in the row above. It is taller than the title, which must not move for it.
+                            if zoom.isZoomed { OSMPlayerZoomResetButton(zoom: zoom).frame(height: 22, alignment: .top) }
                         }
-                        .padding(.horizontal, 2)
                     }
                 } else {
                     HStack(spacing: 12) {
                         closePlayerButton
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(displayTitle)
-                                .font(.headline.weight(.bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            diagnosticsMetaRow
-                        }
-                        .layoutPriority(1)
-
+                        titleText.layoutPriority(1)
                         Spacer(minLength: 12)
-
-                        danmakuToggleButton
-                        statsToggleButton
+                        outputButtons
+                        topActions
                     }
                 }
             }
@@ -282,217 +368,450 @@ struct OSMFullScreenPlayerView: View {
             .padding(.bottom, 12)
             .background(
                 LinearGradient(colors: [.black.opacity(0.78), .clear], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea(edges: .top)
+                    .ignoresSafeArea(edges: [.top, .horizontal])
             )
+            .osmPlayerControl(visible: showsControls && !scrub.isActive)
 
-            Spacer()
+            Spacer(minLength: 0)
 
-            // Bottom Transport & Scrubber Bar
             VStack(spacing: 12) {
-                // Timeline Scrubber with Chapter Skip Regions
-                HStack(spacing: 10) {
-                    Text(formatTime(isScrubbing ? scrubPosition : session.currentTime))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.9))
-                        .frame(minWidth: 48, alignment: .trailing)
-
-                    ZStack(alignment: .leading) {
-                        // Colored chapter skip zones behind slider
-                        if session.duration > 0 {
-                            GeometryReader { geo in
-                                ForEach(Array(session.chapterLayout.allRegions.enumerated()), id: \.offset) { _, region in
-                                    let left = geo.size.width * CGFloat(region.start / session.duration)
-                                    let width = max(3, geo.size.width * CGFloat((region.end - region.start) / session.duration))
-                                    Capsule()
-                                        .fill(colorForRegion(region.kind).opacity(0.75))
-                                        .frame(width: width, height: 5)
-                                        .offset(x: left)
-                                }
-                            }
-                            .frame(height: 5)
-                            .allowsHitTesting(false)
-                        }
-
-                        Slider(
-                            value: Binding(
-                                get: { isScrubbing ? scrubPosition : session.currentTime },
-                                set: { scrubPosition = $0 }
-                            ),
-                            in: 0...max(1, session.duration),
-                            onEditingChanged: { editing in
-                                isScrubbing = editing
-                                if editing {
-                                    hideControlsTask?.cancel()
-                                } else {
-                                    Task {
-                                        await session.seek(to: scrubPosition)
-                                        scheduleAutoHide()
-                                    }
-                                }
-                            }
-                        )
-                        .tint(appState.accentColor)
-                    }
-
-                    Text(formatTime(session.duration))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.72))
-                        .frame(minWidth: 48, alignment: .leading)
+                if isCompactWidth { transportButtons }
+                if showsBottomBar, session.status != .ended {
+                    OSMPlayerTimeline(session: session, scrub: scrub)
+                        .frame(height: 31)
+                } else {
+                    Color.clear.frame(height: 31)
                 }
-
-                // Transport Actions
-                HStack(spacing: 20) {
-                    Button {
-                        Task { await session.seekRelative(-15) }
-                        scheduleAutoHide()
-                    } label: {
-                        Image(systemName: "gobackward.15")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(.white)
-                    }
-
-                    Button {
-                        session.togglePlayPause()
-                        scheduleAutoHide()
-                    } label: {
-                        Image(systemName: session.status.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title2.weight(.bold))
-                            .foregroundStyle(.black)
-                            .frame(width: 48, height: 48)
-                            .background(appState.accentColor, in: Circle())
-                    }
-
-                    Button {
-                        Task { await session.seekRelative(15) }
-                        scheduleAutoHide()
-                    } label: {
-                        Image(systemName: "goforward.15")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(.white)
-                    }
-
-                    Spacer()
-
-                    // Speed Picker
-                    Menu {
-                        ForEach(speedChoices, id: \.self) { rate in
-                            Button {
-                                session.setRate(rate)
-                            } label: {
-                                HStack {
-                                    Text(String(format: "%.2gx", rate))
-                                    if abs(session.playbackRate - rate) < 0.01 { Image(systemName: "checkmark") }
-                                }
-                            }
-                        }
-                    } label: {
-                        Text(String(format: "%.2gx", session.playbackRate))
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .osmGlassPill()
-                    }
-
-                    // Audio & Subtitle Sheet Trigger
-                    Button {
-                        showTrackSheet = true
-                    } label: {
-                        Label(
-                            session.isSubtitleTranslationActive ? "实时字幕" : "音轨 / 字幕",
-                            systemImage: session.isSubtitleTranslationActive ? "sparkles" : "text.bubble"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(session.isSubtitleTranslationActive ? appState.accentColor : .white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .osmGlassPill(tint: session.isSubtitleTranslationActive ? appState.accentColor : nil)
-                    }
-                }
+                bottomActions
+                    .osmPlayerControl(visible: !scrub.isActive)
             }
             .padding(.horizontal, 22)
             .padding(.top, 16)
-            .padding(.bottom, 22)
+            .padding(.bottom, 14)
             .background(
                 LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom)
-                    .ignoresSafeArea(edges: .bottom)
+                    .ignoresSafeArea(edges: [.bottom, .horizontal])
             )
+            .osmPlayerControl(visible: showsBottomBar)
         }
+        .animation(.easeInOut(duration: 0.2), value: scrub.isActive)
+    }
+
+    private var titleText: some View {
+        Text(displayTitle)
+            .font(.headline.weight(.bold))
+            .foregroundStyle(.white)
+            .lineLimit(1)
     }
 
     private var closePlayerButton: some View {
         Button {
-            openTask?.cancel()
-            openTask = nil
-            session.stopAndReportNonBlocking()
-            dismiss()
+            appState.closeVideo(playback)
         } label: {
-            Image(systemName: "chevron.down")
-                .font(.headline.weight(.bold))
-                .foregroundStyle(.white)
-                .frame(width: 38, height: 38)
+            barIcon("chevron.down")
+        }
+        .accessibilityLabel("关闭播放器")
+    }
+
+    /// Where the picture goes.
+    private var outputButtons: some View {
+        HStack(spacing: 10) {
+            OSMAirPlayButton(accent: appState.accentColor)
+                .frame(width: 40, height: 40)
                 .osmGlassPill()
+                .accessibilityLabel("投屏")
+            if let pictureInPicture = playback.pictureInPicture {
+                Button {
+                    pictureInPicture.start()
+                } label: {
+                    barIcon("pip.enter", color: .white.opacity(pictureInPicture.isPossible ? 1 : 0.35))
+                }
+                .disabled(!pictureInPicture.isPossible)
+                .accessibilityLabel("画中画")
+            }
         }
     }
 
-    private var diagnosticsMetaRow: some View {
-        HStack(spacing: 6) {
-            let mode = session.diagnostics.decodeMode
-            let modeColor: Color = switch mode {
-            case .hardware: appState.accentColor
-            case .software: OSMTheme.amber
-            case .unknown: .white.opacity(0.75)
+    private var topActions: some View {
+        HStack(spacing: 10) {
+            if zoom.isZoomed, !isCompactWidth { OSMPlayerZoomResetButton(zoom: zoom) }
+            danmakuToggleButton
+            Button {
+                isLocked = true
+                revealControls()
+            } label: {
+                barIcon("lock.open")
             }
-            Label(
-                session.diagnostics.shortDecodeBadge,
-                systemImage: mode == .hardware ? "cpu.fill" : "cpu"
-            )
-            .font(.caption2.weight(.bold))
-            .foregroundStyle(modeColor)
-            .fixedSize(horizontal: true, vertical: false)
-
-            Text("· \(session.diagnostics.dynamicRange)")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.82))
-                .fixedSize(horizontal: true, vertical: false)
-
-            if !session.diagnostics.videoDecoder.isEmpty {
-                Text("· \(session.diagnostics.videoDecoder)")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.68))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
+            .accessibilityLabel("锁定屏幕操作")
+            moreMenu
         }
     }
 
     private var danmakuToggleButton: some View {
         Button {
-            session.danmakuConfig.enabled.toggle()
+            session.danmaku.setEnabled(!session.danmaku.isEnabled)
+            explainsDanmaku = session.danmaku.isEnabled
         } label: {
-            Image(systemName: session.danmakuConfig.enabled ? "captions.bubble.fill" : "captions.bubble")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(session.danmakuConfig.enabled ? appState.accentColor : .white.opacity(0.75))
-                .frame(width: 38, height: 38)
-                .osmGlassPill()
+            barIcon(
+                session.danmaku.isEnabled ? "captions.bubble.fill" : "captions.bubble",
+                color: session.danmaku.isEnabled ? appState.accentColor : .white
+            )
+        }
+        .accessibilityLabel(session.danmaku.isEnabled ? "关闭弹幕" : "打开弹幕")
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            if session.sources.count > 1 {
+                Picker(selection: Binding(
+                    get: { session.activeSource?.id ?? "" },
+                    set: { session.switchSource(to: $0) }
+                )) {
+                    ForEach(session.sources) { source in
+                        Text(source.name ?? source.id).tag(source.id)
+                    }
+                } label: {
+                    Label("版本", systemImage: "square.stack")
+                }
+                .pickerStyle(.menu)
+            }
+            Toggle(isOn: Binding(get: { zoom.isFilling }, set: { zoom.setFilling($0) })) {
+                Label("画面填满屏幕", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            Button {
+                showDanmakuSheet = true
+            } label: {
+                Label("弹幕设置", systemImage: "captions.bubble")
+            }
+            Toggle(isOn: $showStatsHUD.animation()) {
+                Label("诊断信息", systemImage: "waveform.path.ecg")
+            }
+        } label: {
+            barIcon("ellipsis")
+        }
+        .accessibilityLabel("更多")
+    }
+
+    private func barIcon(_ name: String, color: Color = .white) -> some View {
+        Image(systemName: name)
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(color)
+            .frame(width: 40, height: 40)
+            .osmGlassPill()
+            .contentShape(Circle())
+    }
+
+    /// Both sides share the width left over by the transport buttons equally, which keeps those centred.
+    private var bottomActions: some View {
+        HStack(spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                speedAndTracks(iconsOnly: false)
+                speedAndTracks(iconsOnly: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !isCompactWidth { transportButtons }
+
+            HStack(spacing: 10) {
+                if item.type == "Episode", item.seriesId != nil {
+                    Button {
+                        showEpisodeSheet = true
+                    } label: {
+                        pillLabel("选集", systemImage: "list.bullet")
+                    }
+                }
+                if UIDevice.current.userInterfaceIdiom == .phone { fullScreenButton }
+            }
+            .frame(maxWidth: isCompactWidth ? nil : .infinity, alignment: .trailing)
         }
     }
 
-    private var statsToggleButton: some View {
-        Button {
-            withAnimation { showStatsHUD.toggle() }
+    private var fullScreenButton: some View {
+        let isLandscape = screenSize.width > screenSize.height
+        return Button {
+            if isLandscape { OSMOrientation.leaveLandscape() } else { OSMOrientation.enterLandscape() }
         } label: {
-            Image(systemName: "waveform.path.ecg")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(showStatsHUD ? appState.accentColor : .white.opacity(0.75))
-                .frame(width: 38, height: 38)
-                .osmGlassPill()
+            pillLabel(nil, systemImage: isLandscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+        }
+        .accessibilityLabel(isLandscape ? "退出全屏" : "全屏")
+    }
+
+    private func speedAndTracks(iconsOnly: Bool) -> some View {
+        HStack(spacing: 10) {
+            Menu {
+                Picker("倍速", selection: Binding(get: { session.playbackRate }, set: { session.setRate($0) })) {
+                    ForEach(speedChoices, id: \.self) { Text(String(format: "%.3gx", $0)).tag($0) }
+                }
+            } label: {
+                pillLabel(iconsOnly ? nil : String(format: "%.3gx", session.playbackRate), systemImage: "speedometer")
+            }
+            .accessibilityLabel("倍速")
+
+            Button {
+                showTrackSheet = true
+            } label: {
+                pillLabel(
+                    iconsOnly ? nil : session.isSubtitleTranslationActive ? "实时字幕" : "字幕音轨",
+                    systemImage: session.isSubtitleTranslationActive ? "sparkles" : "text.bubble",
+                    tint: session.isSubtitleTranslationActive ? appState.accentColor : nil
+                )
+            }
+            .accessibilityLabel("字幕音轨")
+        }
+    }
+
+    private func pillLabel(_ title: String?, systemImage: String, tint: Color? = nil) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+            if let title { Text(title) }
+        }
+        .font(.footnote.weight(.semibold).monospacedDigit())
+        .foregroundStyle(tint ?? .white)
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 13)
+        .frame(minWidth: 44, minHeight: 44)
+        .osmGlassPill(tint: tint)
+        .contentShape(Capsule())
+    }
+
+    /// The sound is on the receiver but the picture is not.
+    @ViewBuilder
+    private var airPlayNotice: some View {
+        if session.airPlayPicture != .followsSound, showsControls {
+            VStack {
+                HStack(spacing: 12) {
+                    Text(session.airPlayPicture == .canMove ? "目前只投放了声音" : "这个视频只能投放声音，画面留在本机")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                    if session.airPlayPicture == .canMove {
+                        Button("在电视上显示画面") { session.aetherBackend?.showPictureOnAirPlayReceiver() }
+                            .font(.caption.weight(.bold))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .osmGlassPill(tint: appState.accentColor)
+                .padding(.top, isCompactWidth ? 122 : 64)
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: - Center
+
+    /// The middle stays free for the picture except while loading, after a failure and at the end.
+    @ViewBuilder
+    private var centerStage: some View {
+        switch session.status {
+        case .failed(let message):
+            stageCard(icon: "exclamationmark.triangle.fill", title: "播放失败", message: message) {
+                Button("重试") { session.retry() }
+                    .buttonStyle(.borderedProminent)
+            }
+        case .ended:
+            endedCard
+        default:
+            // While the controls show, the play button carries the short waits.
+            if session.status == .loading || session.isRestoring || (session.status.isBusy && !showsControls && !scrub.isActive) {
+                ProgressView().controlSize(.large).tint(appState.accentColor)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// Never in the middle, where they would cover the picture: above the progress bar in narrow windows, otherwise on
+    /// the line below it.
+    private var transportButtons: some View {
+        HStack(spacing: isCompactWidth ? 14 : 20) {
+            let isEpisode = item.type == "Episode"
+            // A video on its way back after a background trip can already be told to play or not.
+            let isPlaying = session.isRestoring ? session.playsAfterRestore : session.status.isPlaying
+            if isEpisode {
+                transportButton("backward.end.fill", label: "上一集", enabled: session.previousEpisode != nil) {
+                    if let previous = session.previousEpisode { session.play(previous) }
+                }
+            }
+            transportButton("gobackward.10", label: "快退 10 秒") {
+                Task { await session.seekRelative(-Self.seekStep) }
+            }
+            Button {
+                session.togglePlayPause()
+                scheduleAutoHide()
+            } label: {
+                Group {
+                    if session.status == .buffering {
+                        ProgressView().tint(.black)
+                    } else {
+                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: isCompactWidth ? 24 : 20, weight: .bold))
+                    }
+                }
+                .foregroundStyle(.black.opacity(session.status == .loading ? 0.35 : 1))
+                .frame(width: isCompactWidth ? 56 : 48, height: isCompactWidth ? 56 : 48)
+                .background(appState.accentColor, in: Circle())
+            }
+            .disabled(session.status.isBusy)
+            .accessibilityLabel(isPlaying ? "暂停" : "播放")
+            transportButton("goforward.10", label: "快进 10 秒") {
+                Task { await session.seekRelative(Self.seekStep) }
+            }
+            if isEpisode {
+                transportButton("forward.end.fill", label: "下一集", enabled: session.nextEpisode.episode != nil) {
+                    if let next = session.nextEpisode.episode { session.play(next) }
+                }
+            }
+        }
+        .osmPlayerControl(visible: showsTransport)
+    }
+
+    private func transportButton(
+        _ icon: String, label: String, enabled: Bool = true, action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            action()
+            scheduleAutoHide()
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(.white.opacity(enabled ? 1 : 0.35))
+                .frame(width: 44, height: 44)
+                .background(.black.opacity(0.5), in: Circle())
+                .contentShape(Circle())
+        }
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
+
+    @ViewBuilder
+    private var endedCard: some View {
+        switch session.nextEpisode {
+        case .loading:
+            stageCard(icon: "checkmark.circle.fill", title: "本集已播完", message: "正在读取下一集…") {
+                ProgressView()
+            }
+        case .available(let next):
+            stageCard(icon: "checkmark.circle.fill", title: "本集已播完", message: "下一集：\(episodeTitle(next))") {
+                Button("重播") { session.replay() }.buttonStyle(.bordered)
+                Button("播放下一集") { session.play(next) }.buttonStyle(.borderedProminent)
+            }
+        case .failed:
+            stageCard(icon: "wifi.exclamationmark", title: "本集已播完", message: "无法读取下一集") {
+                Button("重播") { session.replay() }.buttonStyle(.bordered)
+                Button("重试") { session.retryNextEpisode() }.buttonStyle(.borderedProminent)
+            }
+        case .none:
+            stageCard(
+                icon: "checkmark.circle.fill",
+                title: "播放结束",
+                message: item.type == "Episode" ? "已经是最后一集" : item.name
+            ) {
+                Button("重播") { session.replay() }.buttonStyle(.bordered)
+                Button("关闭") { appState.closeVideo(playback) }.buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
+    private func stageCard<Actions: View>(
+        icon: String, title: String, message: String, @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.largeTitle)
+                .foregroundStyle(session.status == .ended ? appState.accentColor : OSMTheme.amber)
+            Text(title)
+                .font(.headline.weight(.bold))
+                .foregroundStyle(.white)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.8))
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) { actions() }
+        }
+        .padding(22)
+        .frame(maxWidth: 340)
+        .osmGlassCard(cornerRadius: 20)
+    }
+
+    // MARK: - Skip & Up Next
+
+    @ViewBuilder
+    private var skipOrUpNext: some View {
+        if !scrub.isActive, !isLocked || session.upNextSeconds != nil {
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    if let next = session.nextEpisode.episode, let seconds = session.upNextSeconds {
+                        upNextCard(next, seconds: seconds)
+                            .padding(.bottom, promptBottom(height: 106))
+                    } else if let region = session.activeSkipRegion,
+                              region.end < session.duration || session.nextEpisode.episode == nil {
+                        skipButton(region)
+                            .padding(.bottom, promptBottom(height: 40))
+                    }
+                }
+                .padding(.trailing, isCompactWidth ? 18 : 24)
+            }
+        }
+    }
+
+    private func skipButton(_ region: OSMSkipRegion) -> some View {
+        Button {
+            Task { await session.skipActiveSegment() }
+        } label: {
+            Label(region.actionLabel, systemImage: "forward.end.fill")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(appState.accentColor, in: Capsule())
+                .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+        }
+    }
+
+    private func upNextCard(_ next: OSMMediaItem, seconds: Int) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(seconds) 秒后播放下一集")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(appState.accentColor)
+                Text(episodeTitle(next))
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 10) {
+                Button("取消") { session.cancelUpNext() }
+                    .buttonStyle(.bordered)
+                Button("立即播放") { session.play(next) }
+                    .buttonStyle(.borderedProminent)
+            }
+            .controlSize(.regular)
+            .disabled(isLocked)
+        }
+        .padding(14)
+        .frame(maxWidth: 260, alignment: .leading)
+        .osmGlassCard(cornerRadius: 16)
+        .transition(.opacity)
+    }
+
+    private var unlockButton: some View {
+        VStack {
+            Spacer()
+            Button {
+                isLocked = false
+                revealControls()
+            } label: {
+                pillLabel("点按解锁", systemImage: "lock.fill")
+            }
+            .padding(.bottom, 40)
         }
     }
 
     private var statsCard: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text("硬解实时诊断")
+            Text("实时诊断 · \(session.diagnostics.shortDecodeBadge)")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(appState.accentColor)
             Text("引擎：AetherEngine")
@@ -504,7 +823,7 @@ struct OSMFullScreenPlayerView: View {
             if let container = session.activeSource?.container {
                 Text("封装容器：\(container.uppercased())")
             }
-            Text("弹幕数量：\(session.danmakuComments.count) 条")
+            Text("弹幕：已加载 \(session.danmaku.timeline.comments.count) 条")
             if session.isSubtitleTranslationActive {
                 let statusSuffix = session.subtitleTranslationComplete ? "（已完成）" : "（窗口实时翻译中）"
                 Text("实时字幕：\(session.subtitleTranslationLabel ?? "已开启") · \(session.subtitleTranslationCueCount) 条\(statusSuffix)")
@@ -595,6 +914,18 @@ struct OSMFullScreenPlayerView: View {
                     }
                 }
 
+                if session.assScript != nil, !session.isSubtitleTranslationActive {
+                    Section {
+                        Toggle("使用原始样式", isOn: Binding(
+                            get: { session.usesOriginalSubtitleStyle },
+                            set: { session.setUsesOriginalSubtitleStyle($0) }
+                        ))
+                        .tint(appState.accentColor)
+                    } footer: {
+                        Text("按字幕自带的字体、颜色、位置和特效显示，字幕大小设置不起作用。")
+                    }
+                }
+
                 Section("字幕大小（当前 \(Int(round(session.subtitleScale * 100)))%）") {
                     HStack(spacing: 10) {
                         ForEach(subtitleScaleChoices, id: \.value) { choice in
@@ -630,10 +961,12 @@ struct OSMFullScreenPlayerView: View {
     }
 
     private var displayTitle: String {
-        if let series = launch.item.seriesName, let code = launch.item.episodeCodeLabel {
-            return "\(series) · \(code) \(launch.item.name)"
-        }
-        return launch.item.name
+        if let series = item.seriesName { return "\(series) · \(episodeTitle(item))" }
+        return item.name
+    }
+
+    private func episodeTitle(_ episode: OSMMediaItem) -> String {
+        [episode.episodeCodeLabel, episode.name].compactMap { $0 }.joined(separator: " ")
     }
 
     private func translationSubtitleCaption(for plan: OSMSubtitleTranslationPlan) -> String {
@@ -655,33 +988,6 @@ struct OSMFullScreenPlayerView: View {
         return "\(base) · 准备中…"
     }
 
-    private func colorForRegion(_ kind: OSMSkipSegmentKind) -> Color {
-        switch kind {
-        case .intro: return appState.accentColor
-        case .commercial: return OSMTheme.amber
-        case .credits, .preview: return OSMTheme.sky
-        }
-    }
-
-    private func startOpenPlayback() {
-        openTask?.cancel()
-        openTask = Task {
-            await openPlayback()
-        }
-    }
-
-    private func openPlayback() async {
-        guard let api = appState.api else { return }
-        await session.open(
-            item: launch.item,
-            api: api,
-            prefs: appState.preferencesStore,
-            preferenceScope: appState.preferenceScope,
-            preferredSourceId: launch.preferredSourceId,
-            startFromBeginning: launch.startFromBeginning
-        )
-    }
-
     private func revealControls() {
         withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
         scheduleAutoHide()
@@ -691,106 +997,57 @@ struct OSMFullScreenPlayerView: View {
         hideControlsTask?.cancel()
         hideControlsTask = Task {
             try? await Task.sleep(for: .seconds(4.5))
-            if !Task.isCancelled && !isScrubbing && session.status.isPlaying {
-                await MainActor.run {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        controlsVisible = false
-                    }
-                }
-            }
+            guard !Task.isCancelled, !scrub.isActive, session.status.isPlaying else { return }
+            withAnimation(.easeInOut(duration: 0.25)) { controlsVisible = false }
         }
-    }
-
-    private func formatTime(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
-        let total = Int(seconds)
-        if total >= 3600 {
-            return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
-        }
-        return String(format: "%02d:%02d", total / 60, total % 60)
     }
 }
 
-#if os(iOS)
-/// UIKit-backed gesture overlay for deterministic single-tap (toggle controls),
-/// double-tap (play/pause), and genuine long-press (>= 0.5s hold for 2.0x speed).
-/// Unlike SwiftUI's `onLongPressGesture(pressing:)`, `.began` only fires after the finger
-/// has actually been held down for `minimumPressDuration`, so light taps never trigger speed boost.
-private struct OSMPlayerGestureOverlay: UIViewRepresentable {
-    let onSingleTap: () -> Void
-    let onDoubleTap: () -> Void
-    let onLongPressChanged: (Bool) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
-            onSingleTap: onSingleTap,
-            onDoubleTap: onDoubleTap,
-            onLongPressChanged: onLongPressChanged
-        )
+private extension View {
+    func osmPlayerControl(visible: Bool) -> some View {
+        opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
     }
+}
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = true
+/// Shows how far the picture is zoomed in and brings the whole picture back. A view of its own because the scale changes
+/// with every step of a pinch.
+private struct OSMPlayerZoomResetButton: View {
+    let zoom: OSMVideoZoom
 
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap))
-        doubleTap.numberOfTapsRequired = 2
+    var body: some View {
+        Button {
+            zoom.setFilling(false)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                Text(String(format: "%.1f×", zoom.scale))
+            }
+            .font(.footnote.weight(.semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .fixedSize()
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .osmGlassPill()
+            .contentShape(Capsule())
+        }
+        .accessibilityLabel("恢复原始大小")
+    }
+}
 
-        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
-        singleTap.numberOfTapsRequired = 1
-        singleTap.require(toFail: doubleTap)
+/// The system's AirPlay button, which opens the list of receivers.
+private struct OSMAirPlayButton: UIViewRepresentable {
+    let accent: Color
 
-        let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.5
-        longPress.allowableMovement = 20
-
-        view.addGestureRecognizer(doubleTap)
-        view.addGestureRecognizer(singleTap)
-        view.addGestureRecognizer(longPress)
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.prioritizesVideoDevices = true
+        view.tintColor = .white
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.onSingleTap = onSingleTap
-        context.coordinator.onDoubleTap = onDoubleTap
-        context.coordinator.onLongPressChanged = onLongPressChanged
-    }
-
-    @MainActor
-    final class Coordinator: NSObject {
-        var onSingleTap: () -> Void
-        var onDoubleTap: () -> Void
-        var onLongPressChanged: (Bool) -> Void
-
-        init(
-            onSingleTap: @escaping () -> Void,
-            onDoubleTap: @escaping () -> Void,
-            onLongPressChanged: @escaping (Bool) -> Void
-        ) {
-            self.onSingleTap = onSingleTap
-            self.onDoubleTap = onDoubleTap
-            self.onLongPressChanged = onLongPressChanged
-        }
-
-        @objc func handleSingleTap() {
-            onSingleTap()
-        }
-
-        @objc func handleDoubleTap() {
-            onDoubleTap()
-        }
-
-        @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-            switch recognizer.state {
-            case .began:
-                onLongPressChanged(true)
-            case .ended, .cancelled, .failed:
-                onLongPressChanged(false)
-            default:
-                break
-            }
-        }
+    func updateUIView(_ view: AVRoutePickerView, context: Context) {
+        view.activeTintColor = UIColor(accent)
     }
 }
-#endif

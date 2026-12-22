@@ -1,3 +1,4 @@
+import AetherEngine
 import CoreGraphics
 import Foundation
 import OSMCore
@@ -43,6 +44,8 @@ public struct OSMPlayerTrack: Identifiable, Equatable, Sendable {
 public struct OSMRenderedSubtitleCue: Identifiable, Sendable {
     public enum Content: Sendable {
         case text(String)
+        /// An event of the running `OSMASSScript`, see `OSMASSLine`.
+        case ass(String)
         case bitmap(CGImage, position: CGRect, canvasSize: CGSize)
     }
 
@@ -57,6 +60,27 @@ public struct OSMRenderedSubtitleCue: Identifiable, Sendable {
         self.endTime = endTime
         self.content = content
     }
+}
+
+/// What the events of an ASS subtitle track refer to.
+public struct OSMASSScript: Sendable {
+    /// Changes with the contents, which are too large to be compared.
+    let id = UUID()
+    let trackId: Int
+    /// Script info and styles.
+    let header: String
+    /// Fonts that come with the file.
+    let fonts: [FontAttachment]
+}
+
+/// Where the picture is while an AirPlay receiver plays the sound.
+public enum OSMAirPlayPicture: Equatable, Sendable {
+    /// Not on AirPlay, or the receiver gets the picture as well.
+    case followsSound
+    /// Only this device can show it.
+    case staysHere
+    /// Would move to the receiver if the user confirms that it has a screen.
+    case canMove
 }
 
 public struct OSMPlayerDiagnostics: Equatable, Sendable {
@@ -114,8 +138,14 @@ public protocol OSMPlayerBackendProtocol: AnyObject {
     var onDiagnosticsChange: ((OSMPlayerDiagnostics) -> Void)? { get set }
     var onTracksChange: (([OSMPlayerTrack], Int?, [OSMPlayerTrack], Int?) -> Void)? { get set }
     var onSubtitleCuesChange: (([OSMRenderedSubtitleCue]) -> Void)? { get set }
+    /// The script of the active subtitle track, `nil` unless that is an ASS one.
+    var onASSScriptChange: ((OSMASSScript?) -> Void)? { get set }
     var onVideoSizeChange: ((CGSize) -> Void)? { get set }
+    var onAirPlayPictureChange: ((OSMAirPlayPicture) -> Void)? { get set }
 
+    /// Whether a load should replace the running item instead of following a `stop()`: with a gap in between, Picture in
+    /// Picture closes and iOS refuses to start the next item in the background.
+    var replacesItemInPlace: Bool { get }
     func load(_ request: OSMPlaybackLoadRequest) async throws
     func play()
     func pause()
@@ -125,6 +155,14 @@ public protocol OSMPlayerBackendProtocol: AnyObject {
     func seek(to seconds: TimeInterval) async
     func selectAudioTrack(id: Int)
     func selectSubtitleTrack(id: Int?)
+    /// Whether the video was released in the background and has to be rebuilt before it can play again.
+    var needsRestore: Bool { get }
+    /// Rebuilds a released video, paused at the same position. Status, clock and tracks stay silent until it is back.
+    func restoreAfterBackground() async throws
+    /// Lets a restore finish without a picture while the app is still in the background, for its sound.
+    var restoresInBackground: Bool { get set }
+    /// Fetches the opening bytes of a stream that will be loaded later with the same URL and headers.
+    func prewarm(url: URL, httpHeaders: [String: String]) async
 }
 
 /// Abstract API interface for `OSMPlayerSession` playback lifecycle and reporting
@@ -135,13 +173,31 @@ public protocol OSMPlaybackSessionAPI: Sendable {
     var userId: String { get async }
     func currentEndpoint() async throws -> String
     func fetchPlaybackInfo(itemId: String) async throws -> OSMPlaybackInfoResponse
-    func fetchDanmaku(itemId: String, playSessionId: String?) async throws -> OSMDanmakuResponse
+    func fetchNextEpisode(itemId: String) async throws -> OSMMediaItem?
+    func fetchSeasons(seriesId: String) async throws -> [OSMMediaItem]
+    func fetchEpisodes(seriesId: String, seasonId: String?, startIndex: Int, limit: Int) async throws -> OSMItemsPage<OSMMediaItem>
+    func fetchPreviewThumbnails(itemId: String, mediaSourceId: String) async throws -> OSMPreviewThumbnails?
+    func fetchDanmaku(itemId: String, playSessionId: String, start: TimeInterval) async throws -> OSMDanmakuResponse
+    func fetchDanmakuPreference() async throws -> OSMDanmakuPreference
+    func setDanmakuEnabled(_ enabled: Bool) async throws
     func reportPlaybackStarted(_ payload: OSMPlaybackReportPayload) async
     func reportPlaybackProgress(_ payload: OSMPlaybackReportPayload) async
     func reportPlaybackStopped(_ payload: OSMPlaybackReportPayload) async
 }
 
 extension OSMAPIClient: OSMPlaybackSessionAPI {}
+
+public enum OSMNextEpisodeState: Equatable, Sendable {
+    case none
+    case loading
+    case available(OSMMediaItem)
+    case failed
+
+    public var episode: OSMMediaItem? {
+        if case .available(let episode) = self { return episode }
+        return nil
+    }
+}
 
 public struct OSMExternalSubtitleRequest: Sendable, Equatable {
     public let url: URL
@@ -159,10 +215,11 @@ public struct OSMPlaybackLoadRequest: Sendable {
     public let url: URL
     public let httpHeaders: [String: String]
     public let userAgent: String
-    public let startPosition: TimeInterval
-    public let initialAudioStreamIndex: Int?
-    public let initialSubtitleTrackId: Int?
-    public let suppressNativeSubtitles: Bool
+    public internal(set) var startPosition: TimeInterval
+    public let rate: Float
+    public internal(set) var initialAudioStreamIndex: Int?
+    public internal(set) var initialSubtitleTrackId: Int?
+    public internal(set) var suppressNativeSubtitles: Bool
     public let blurayPlaylist: Int?
     public let externalSubtitles: [OSMExternalSubtitleRequest]
 
@@ -171,6 +228,7 @@ public struct OSMPlaybackLoadRequest: Sendable {
         httpHeaders: [String: String],
         userAgent: String,
         startPosition: TimeInterval = 0,
+        rate: Float = 1,
         initialAudioStreamIndex: Int? = nil,
         initialSubtitleTrackId: Int? = nil,
         suppressNativeSubtitles: Bool = false,
@@ -181,6 +239,7 @@ public struct OSMPlaybackLoadRequest: Sendable {
         self.httpHeaders = httpHeaders
         self.userAgent = userAgent
         self.startPosition = startPosition
+        self.rate = rate
         self.initialAudioStreamIndex = initialAudioStreamIndex
         self.initialSubtitleTrackId = initialSubtitleTrackId
         self.suppressNativeSubtitles = suppressNativeSubtitles

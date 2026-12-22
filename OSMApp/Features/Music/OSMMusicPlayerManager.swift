@@ -42,62 +42,6 @@ public enum OSMMusicPlayMode: String, CaseIterable, Sendable {
     }
 }
 
-/// Non-isolated bridge for `MPRemoteCommandCenter` so MediaRemote background callbacks
-/// never trigger Swift 6 `@MainActor` executor assertions.
-private final class OSMRemoteCommandBridge: NSObject, @unchecked Sendable {
-    weak var manager: OSMMusicPlayerManager?
-
-    init(manager: OSMMusicPlayerManager) {
-        self.manager = manager
-    }
-
-    @objc func handlePlay(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        Task { @MainActor [weak manager] in
-            if manager?.isPlaying == false { manager?.togglePlayPause() }
-        }
-        return .success
-    }
-
-    @objc func handlePause(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        Task { @MainActor [weak manager] in
-            manager?.pause()
-        }
-        return .success
-    }
-
-    @objc func handleTogglePlayPause(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        Task { @MainActor [weak manager] in
-            manager?.togglePlayPause()
-        }
-        return .success
-    }
-
-    @objc func handleNextTrack(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        Task { @MainActor [weak manager] in
-            manager?.nextTrack()
-        }
-        return .success
-    }
-
-    @objc func handlePreviousTrack(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        Task { @MainActor [weak manager] in
-            manager?.previousTrack()
-        }
-        return .success
-    }
-
-    @objc func handleChangePlaybackPosition(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
-            return .commandFailed
-        }
-        let target = posEvent.positionTime
-        Task { @MainActor [weak manager] in
-            manager?.seek(to: target)
-        }
-        return .success
-    }
-}
-
 /// Global `@MainActor` native audio player for OSM Music libraries.
 /// Uses `AVPlayer` with `AVAudioSession(.playback)` for background & Lock Screen playback,
 /// pins OSM `User-Agent` & `X-Emby-Token` headers for 115 302 direct-play, falls back to
@@ -105,7 +49,7 @@ private final class OSMRemoteCommandBridge: NSObject, @unchecked Sendable {
 /// reports listen history to OSM, and loads synced LRC lyrics.
 @MainActor
 @Observable
-public final class OSMMusicPlayerManager {
+public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
     public private(set) var queue: [OSMMediaItem] = []
     public private(set) var currentIndex: Int = -1
     public private(set) var isPlaying: Bool = false
@@ -146,7 +90,7 @@ public final class OSMMusicPlayerManager {
     private var loadTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
-    private var remoteBridge: OSMRemoteCommandBridge?
+    private var nowPlayingArtwork: MPMediaItemArtwork?
     private var loadGeneration: UInt64 = 0
     private var activeContext: MusicPlaybackContext?
     private var lastProgressReportDate: Date = .distantPast
@@ -168,7 +112,6 @@ public final class OSMMusicPlayerManager {
         if let mode {
             self.playMode = mode
         }
-        configureRemoteCommandsIfNeeded()
         loadCurrentTrack()
     }
 
@@ -221,7 +164,20 @@ public final class OSMMusicPlayerManager {
         errorMessage = nil
         lyrics = .empty
         audioSpecText = ""
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        OSMNowPlayingCenter.shared.release(self)
+    }
+
+    /// A video has been opened or has started to play.
+    func yieldToVideo() {
+        if isPlaying { pause() }
+        guard isLoading else { return }
+        // Would start by itself and pause the video. The play button loads the track again.
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+        consumeActiveContextAndReportStopped(positionSeconds: currentTime)
+        teardownPlayer()
+        isLoading = false
     }
 
     public func nextTrack(fromCompletion: Bool = false) {
@@ -323,6 +279,7 @@ public final class OSMMusicPlayerManager {
         lyricsTask = nil
         artworkTask?.cancel()
         artworkTask = nil
+        nowPlayingArtwork = nil
 
         // Report previous track stopped synchronously consuming its snapshot before loading the next one.
         consumeActiveContextAndReportStopped(positionSeconds: currentTime)
@@ -625,6 +582,9 @@ public final class OSMMusicPlayerManager {
     // MARK: - Audio Session & Lock Screen Now Playing
 
     private func activateAudioSession() {
+        // Everything that starts music comes through here.
+        appState?.videoPlayback?.session.pause()
+        OSMNowPlayingCenter.shared.claim(self)
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [])
@@ -632,44 +592,25 @@ public final class OSMMusicPlayerManager {
         #endif
     }
 
-    private func configureRemoteCommandsIfNeeded() {
-        guard remoteBridge == nil else { return }
-        let bridge = OSMRemoteCommandBridge(manager: self)
-        self.remoteBridge = bridge
-        let center = MPRemoteCommandCenter.shared()
+    func remotePlay() { if !isPlaying { togglePlayPause() } }
+    func remotePause() { pause() }
+    func remoteTogglePlayPause() { togglePlayPause() }
+    func remoteNextTrack() { nextTrack() }
+    func remotePreviousTrack() { previousTrack() }
+    func remoteSkip(by seconds: TimeInterval) { seek(to: currentTime + seconds) }
+    func remoteSeek(to seconds: TimeInterval) { seek(to: seconds) }
 
-        center.playCommand.isEnabled = true
-        center.playCommand.addTarget(bridge, action: #selector(OSMRemoteCommandBridge.handlePlay(_:)))
-
-        center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget(bridge, action: #selector(OSMRemoteCommandBridge.handlePause(_:)))
-
-        center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget(bridge, action: #selector(OSMRemoteCommandBridge.handleTogglePlayPause(_:)))
-
-        center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget(bridge, action: #selector(OSMRemoteCommandBridge.handleNextTrack(_:)))
-
-        center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget(bridge, action: #selector(OSMRemoteCommandBridge.handlePreviousTrack(_:)))
-
-        center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget(bridge, action: #selector(OSMRemoteCommandBridge.handleChangePlaybackPosition(_:)))
-    }
-
-    private func updateNowPlayingInfo(artwork: MPMediaItemArtwork? = nil) {
+    private func updateNowPlayingInfo() {
         guard let track = currentTrack else { return }
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        var info: [String: Any] = [:]
         info[MPMediaItemPropertyTitle] = track.name
         info[MPMediaItemPropertyArtist] = track.artists?.joined(separator: " / ") ?? track.albumArtist ?? ""
         info[MPMediaItemPropertyAlbumTitle] = track.album ?? ""
         info[MPMediaItemPropertyPlaybackDuration] = duration.isFinite ? duration : 0
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime.isFinite ? currentTime : 0
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
-        if let artwork {
-            info[MPMediaItemPropertyArtwork] = artwork
-        }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
+        OSMNowPlayingCenter.shared.publish(info, buttons: .init(next: true, previous: true), by: self)
     }
 
     private func loadNowPlayingArtwork(appState: OSMAppState, track: OSMMediaItem, loadID: UInt64, sessionID: UUID?) {
@@ -680,24 +621,17 @@ public final class OSMMusicPlayerManager {
                   !Task.isCancelled,
                   let image = UIImage(data: data),
                   image.size.width > 0, image.size.height > 0 else { return }
-            let artwork = Self.makeMediaArtwork(from: image)
+            let artwork = OSMNowPlayingCenter.artwork(image)
             await MainActor.run {
                 guard let self,
                       self.loadGeneration == loadID,
                       self.appState?.sessionID == sessionID else { return }
-                self.updateNowPlayingInfo(artwork: artwork)
+                self.nowPlayingArtwork = artwork
+                self.updateNowPlayingInfo()
             }
         }
         #endif
     }
-
-    #if os(iOS)
-    /// Constructed in a `nonisolated` context so MediaPlayer's background XPC thread can safely
-    /// invoke the image provider block without hitting Swift 6 `@MainActor` assertions.
-    private nonisolated static func makeMediaArtwork(from image: UIImage) -> MPMediaItemArtwork {
-        MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-    }
-    #endif
 
     private static func requiresFLACTranscode(source: OSMMediaSource) -> Bool {
         let codec = (source.audioStreams.first?.codec ?? "").lowercased()

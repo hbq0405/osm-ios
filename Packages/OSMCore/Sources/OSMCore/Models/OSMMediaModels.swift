@@ -472,7 +472,7 @@ public struct OSMMediaItem: Sendable, Codable, Equatable, Hashable, Identifiable
     public let people: [OSMPersonCredit]?
     public let chapters: [OSMChapterMarker]?
     public let mediaSources: [OSMMediaSource]?
-    public let userData: OSMUserData?
+    public internal(set) var userData: OSMUserData?
     public let artists: [String]?
     public let album: String?
     public let albumArtist: String?
