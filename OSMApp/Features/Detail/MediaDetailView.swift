@@ -405,7 +405,6 @@ struct MediaDetailView: View {
                                         aspectRatio: 16.0 / 9.0,
                                         cornerRadius: 10
                                     )
-                                    .frame(width: 118)
                                     if ep.playbackProgressFraction > 0.02 {
                                         GeometryReader { geo in
                                             Capsule()
@@ -416,6 +415,7 @@ struct MediaDetailView: View {
                                         .padding(4)
                                     }
                                 }
+                                .frame(width: 118)
 
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 6) {

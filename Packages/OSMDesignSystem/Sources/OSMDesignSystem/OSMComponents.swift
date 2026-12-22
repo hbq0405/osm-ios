@@ -166,12 +166,11 @@ public struct OSMPosterCard: View {
                     .foregroundStyle(OSMTheme.textPrimary)
                     .lineLimit(1)
 
-                if let subtitle = subtitleText {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(OSMTheme.textSecondary)
-                        .lineLimit(1)
-                }
+                // Always there: the first card decides how tall the row is.
+                Text(subtitleText ?? " ")
+                    .font(.caption)
+                    .foregroundStyle(OSMTheme.textSecondary)
+                    .lineLimit(1)
             }
         }
     }

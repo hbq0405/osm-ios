@@ -7,6 +7,7 @@ struct HomeView: View {
 
     @State private var feed = HomeFeed()
     @State private var heroIndex = 0
+    @State private var isRefreshing = false
 
     private static let heroHeight: CGFloat = 460
 
@@ -33,8 +34,22 @@ struct HomeView: View {
         .ignoresSafeArea(edges: .top)
         .refreshable {
             // In a task of its own: SwiftUI may cancel this one when the page updates.
+            isRefreshing = true
             await Task { await feed.load(appState) }.value
+            isRefreshing = false
         }
+
+            // The system's spinner is hidden by the status bar, up to which the page reaches.
+            if isRefreshing {
+                ProgressView()
+                    .tint(appState.accentColor)
+                    .padding(9)
+                    .osmGlassPill()
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.trailing, 16)
+                    .padding(.top, 6)
+                    .allowsHitTesting(false)
+            }
 
             if let active = appState.activeAccount {
                 Button {

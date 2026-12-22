@@ -690,7 +690,6 @@ public final class OSMAppState {
         }
 
         skipMode = await preferencesStore.skipMode(scope: preferenceScope)
-        homeRefreshRevision += 1
 
         await refreshAppearance(for: boundSessionId)
         startHomeEventsSSE(for: boundSessionId)

@@ -12,6 +12,7 @@ struct LoginView: View {
 
     @State private var serverNameInput = ""
     @State private var host = ""
+    @FocusState private var isHostFocused: Bool
     @State private var path = ""
     @State private var port = ""
     @State private var useHTTPS = true
@@ -167,8 +168,10 @@ struct LoginView: View {
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .foregroundStyle(OSMTheme.textPrimary)
-                                    .onChange(of: host) { _, newValue in
-                                        parsePastedFullURLIfNeeded(newValue)
+                                    .focused($isHostFocused)
+                                    .onChange(of: isHostFocused) { _, focused in
+                                        // Not while typing: the address would be split before it is complete.
+                                        if !focused { splitFullURLIfNeeded(host) }
                                     }
                             }
 
@@ -473,8 +476,8 @@ struct LoginView: View {
         }
     }
 
-    /// If user pastes a full URL like `https://example.com:16065/osm` into Host, auto-split it cleanly.
-    private func parsePastedFullURLIfNeeded(_ value: String) {
+    /// If Host holds a full URL like `https://example.com:16065/osm`, auto-split it cleanly.
+    private func splitFullURLIfNeeded(_ value: String) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.contains("://"),
               let comps = URLComponents(string: trimmed),
@@ -494,6 +497,7 @@ struct LoginView: View {
 
     private func submitLogin() async {
         errorText = nil
+        splitFullURLIfNeeded(host)
         let targetURL = composedServerURL
         guard !targetURL.isEmpty else {
             errorText = "请输入服务器主机地址"
