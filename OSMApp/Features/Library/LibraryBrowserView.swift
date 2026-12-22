@@ -412,7 +412,14 @@ struct LibraryItemsView: View {
         .navigationDestination(for: OSMMediaItem.self) { item in
             MediaDetailView(itemId: item.id, initialItem: item)
         }
-        .sheet(isPresented: $filterSheetPresented) {
+        // Gives way to the player, which comes back by itself from Picture in Picture and cannot open over a sheet.
+        .onChange(of: appState.activePlayback == nil) { _, isClosed in
+            if !isClosed { filterSheetPresented = false }
+        }
+        .sheet(isPresented: Binding(
+            get: { filterSheetPresented && appState.activePlayback == nil },
+            set: { filterSheetPresented = $0 }
+        )) {
             LibraryFilterSheet(
                 library: library,
                 filter: Binding(get: { filter }, set: { apply($0) }),

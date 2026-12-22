@@ -6,19 +6,22 @@ import OSMCore
 @MainActor
 @Observable
 final class HomeFeed {
-    struct Section<Value> {
+    struct Section {
         /// `nil` until loaded for the first time.
-        fileprivate(set) var value: Value?
+        fileprivate(set) var value: [OSMMediaItem]?
         fileprivate(set) var error: String?
         fileprivate var requestID = 0
 
-        fileprivate var needsLoad: Bool { value == nil && (error != nil || requestID == 0) }
+        var items: [OSMMediaItem] { value ?? [] }
+        /// Nothing to show, but not known to be empty: still loading, or the latest attempt failed.
+        var isUnknown: Bool { items.isEmpty && (value == nil || error != nil) }
+        fileprivate var needsLoad: Bool { isUnknown && (error != nil || requestID == 0) }
     }
 
-    private(set) var recommendations = Section<[OSMMediaItem]>()
-    private(set) var resume = Section<[OSMMediaItem]>()
-    private(set) var libraries = Section<[OSMMediaItem]>()
-    private(set) var latest: [String: Section<[OSMMediaItem]>] = [:]
+    private(set) var recommendations = Section()
+    private(set) var resume = Section()
+    private(set) var libraries = Section()
+    private(set) var latest: [String: Section] = [:]
     private var latestRunID = 0
 
     private static let maxParallelLatest = 3
@@ -27,30 +30,43 @@ final class HomeFeed {
     var heroItems: [OSMMediaItem]? {
         guard let items = recommendations.value, items.isEmpty else { return recommendations.value }
         if resume.value == nil && resume.error == nil { return nil }
-        return Array((resume.value ?? []).prefix(5))
+        if resume.items.isEmpty && recommendations.error != nil { return nil }
+        return Array(resume.items.prefix(5))
     }
 
     /// Libraries with a "latest" shelf, in the server's order.
     var latestLibraries: [OSMMediaItem] {
-        (libraries.value ?? []).prefix(6).filter {
+        libraries.items.prefix(6).filter {
             !["music", "boxsets", "photos"].contains($0.collectionType?.lowercased() ?? "")
         }
     }
 
     /// Set when there is nothing to show at all.
     var totalFailure: String? {
-        guard recommendations.value == nil, resume.value == nil, libraries.value == nil,
+        guard recommendations.items.isEmpty, resume.items.isEmpty, libraries.items.isEmpty,
               recommendations.error != nil, resume.error != nil else { return nil }
         return libraries.error
     }
-
-    var needsLoad: Bool { recommendations.needsLoad || resume.needsLoad || libraries.needsLoad }
 
     func load(_ appState: OSMAppState) async {
         async let recommendations: Void = loadRecommendations(appState)
         async let resume: Void = loadResume(appState)
         async let libraries: Void = loadLibraries(appState)
         _ = await (recommendations, resume, libraries)
+    }
+
+    /// Only what has not been loaded yet or has failed with nothing to show.
+    func loadMissing(_ appState: OSMAppState) async {
+        await withTaskGroup(of: Void.self) { group in
+            if recommendations.needsLoad { group.addTask { await self.loadRecommendations(appState) } }
+            if resume.needsLoad { group.addTask { await self.loadResume(appState) } }
+            if libraries.needsLoad {
+                group.addTask { await self.loadLibraries(appState) }
+            } else {
+                let failed = latestLibraries.map(\.id).filter { latest[$0]?.needsLoad == true }
+                group.addTask { await self.loadLatest(failed, appState) }
+            }
+        }
     }
 
     func loadRecommendations(_ appState: OSMAppState) async {
@@ -68,7 +84,13 @@ final class HomeFeed {
         let sessionID = appState.sessionID
         await load(\.libraries, appState) { try await $0.fetchLibraryViews() }
         guard runID == latestRunID, appState.sessionID == sessionID else { return }
-        var pending = latestLibraries.map(\.id).makeIterator()
+        await loadLatest(latestLibraries.map(\.id), appState)
+    }
+
+    private func loadLatest(_ libraryIds: [String], _ appState: OSMAppState) async {
+        let runID = latestRunID
+        let sessionID = appState.sessionID
+        var pending = libraryIds.makeIterator()
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<Self.maxParallelLatest {
                 guard let id = pending.next() else { break }
@@ -94,19 +116,21 @@ final class HomeFeed {
         }
         resume.value = resume.value?.map { $0.applying(change) }
         for id in latest.keys {
-            latest[id]?.value = latest[id]?.value?.map { $0.applying(change) }
+            // Read first: reading `latest` inside the assignment to it is a fatal access conflict.
+            let items = latest[id]?.value?.map { $0.applying(change) }
+            latest[id]?.value = items
         }
     }
 
-    private subscript(latestIn libraryId: String) -> Section<[OSMMediaItem]> {
+    private subscript(latestIn libraryId: String) -> Section {
         get { latest[libraryId] ?? Section() }
         set { latest[libraryId] = newValue }
     }
 
-    private func load<Value: Sendable>(
-        _ section: ReferenceWritableKeyPath<HomeFeed, Section<Value>>,
+    private func load(
+        _ section: ReferenceWritableKeyPath<HomeFeed, Section>,
         _ appState: OSMAppState,
-        fetch: (OSMAPIClient) async throws -> Value
+        fetch: (OSMAPIClient) async throws -> [OSMMediaItem]
     ) async {
         guard let api = appState.api else { return }
         let sessionID = appState.sessionID
@@ -114,7 +138,7 @@ final class HomeFeed {
         self[keyPath: section].error = nil
         let requestID = self[keyPath: section].requestID
 
-        var value: Value?
+        var value: [OSMMediaItem]?
         var failure: String?
         do {
             value = try await fetch(api)

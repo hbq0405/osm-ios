@@ -1143,7 +1143,7 @@ struct OSMAPIClientBrowsingTests {
         #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Persons/person-7")
 
         MockAPIURLProtocol.respond(200, #"{"Items":[{"Id":"item-1","Name":"片","Type":"Movie"}],"TotalRecordCount":50,"StartIndex":42}"#)
-        let page = try await client.fetchPersonItems(personId: "person-7", includeItemTypes: "Movie,Series", startIndex: 42)
+        let page = try await client.fetchPersonItems(personId: "person-7", includeItemTypes: "Movie,Series", startIndex: 42, limit: 42)
         #expect(page.items.map(\.id) == ["item-1"] && page.totalRecordCount == 50)
         let url = try #require(MockAPIURLProtocol.lastRequest?.url)
         #expect(url.path == "/api/tv/Persons/person-7/Items")

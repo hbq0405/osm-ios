@@ -76,7 +76,7 @@ struct HomeView: View {
         }
         .task {
             // Runs again when the page comes back: only picks up what is missing.
-            if feed.needsLoad { await Task { await feed.load(appState) }.value }
+            await Task { await feed.loadMissing(appState) }.value
         }
         .onUserDataChange { feed.apply($0) }
         .onChange(of: appState.homeRefreshRevision) { _, _ in
@@ -90,13 +90,13 @@ struct HomeView: View {
         heroSection
 
         // Continue Watching Shelf
-        let resumeItems = appState.displayedResumeItems(feed.resume.value ?? [])
-        if feed.resume.value == nil || !resumeItems.isEmpty {
+        let resumeItems = appState.displayedResumeItems(feed.resume.items)
+        if feed.resume.isUnknown || !resumeItems.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 sectionHeader(
                     title: "继续观看",
                     subtitle: resumeItems.isEmpty ? nil : "\(resumeItems.count) 项未播完",
-                    updateFailed: feed.resume.value != nil && feed.resume.error != nil
+                    updateFailed: !resumeItems.isEmpty && feed.resume.error != nil
                 ) { await feed.loadResume(appState) }
                 if resumeItems.isEmpty {
                     HomeShelfPlaceholder(cardWidth: 248, aspectRatio: 16.0 / 9.0, error: feed.resume.error) {
@@ -128,12 +128,12 @@ struct HomeView: View {
         }
 
         // My Libraries Strip
-        let libraries = feed.libraries.value ?? []
-        if feed.libraries.value == nil || !libraries.isEmpty {
+        let libraries = feed.libraries.items
+        if feed.libraries.isUnknown || !libraries.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 sectionHeader(
                     title: "我的媒体库",
-                    updateFailed: feed.libraries.value != nil && feed.libraries.error != nil
+                    updateFailed: !libraries.isEmpty && feed.libraries.error != nil
                 ) { await feed.loadLibraries(appState) }
                 if libraries.isEmpty {
                     HomeShelfPlaceholder(cardWidth: 176, aspectRatio: 16.0 / 9.0, hasCaption: false, error: feed.libraries.error) {
@@ -163,14 +163,14 @@ struct HomeView: View {
 
         // Per-Library Latest Shelves
         ForEach(feed.latestLibraries) { library in
-            let section = feed.latest[library.id]
-            let items = section?.value ?? []
-            if section?.value == nil || !items.isEmpty {
+            let section = feed.latest[library.id] ?? HomeFeed.Section()
+            let items = section.items
+            if section.isUnknown || !items.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         sectionHeader(
                             title: "最新 · \(library.name)",
-                            updateFailed: section?.value != nil && section?.error != nil
+                            updateFailed: !items.isEmpty && section.error != nil
                         ) { await feed.loadLatest(library.id, appState) }
                         Spacer()
                         NavigationLink(value: LibraryNavTarget(library: library)) {
@@ -181,7 +181,7 @@ struct HomeView: View {
                         .padding(.trailing, 18)
                     }
                     if items.isEmpty {
-                        HomeShelfPlaceholder(cardWidth: 124, aspectRatio: 2.0 / 3.0, error: section?.error) {
+                        HomeShelfPlaceholder(cardWidth: 124, aspectRatio: 2.0 / 3.0, error: section.error) {
                             await feed.loadLatest(library.id, appState)
                         }
                     } else {

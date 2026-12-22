@@ -40,17 +40,23 @@ struct PersonDetailView: View {
     @State private var isLoading = false
     @State private var hasLoaded = false
     @State private var errorMessage: String?
+    @State private var refreshID = 0
     /// A guest may only be credited on episodes, which are listed when there is nothing else.
     @State private var workTypes = Self.titleTypes
 
     private static let titleTypes = "Movie,Series,Video"
+    private static let pageSize = 42
     private let columns = [GridItem(.adaptive(minimum: 112, maximum: 170), spacing: 13)]
 
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
                 VStack(spacing: 12) {
-                    PersonAvatar(url: appState.personImageURL(for: credit, maxWidth: 400), size: 128)
+                    PersonAvatar(
+                        url: appState.personImageURL(for: credit, maxWidth: 400)
+                            ?? person.flatMap { appState.imageURL(for: $0, type: "Primary", maxWidth: 400) },
+                        size: 128
+                    )
                     Text(person?.name ?? credit.name)
                         .font(.title2.weight(.bold))
                         .foregroundStyle(OSMTheme.textPrimary)
@@ -149,10 +155,21 @@ struct PersonDetailView: View {
 
     /// Updates the loaded works in place, e.g. after one was watched.
     private func refreshWorks() async {
-        guard let api = appState.api, let id = credit.rawId, !works.isEmpty,
-              let page = try? await api.fetchPersonItems(personId: id, includeItemTypes: workTypes, limit: works.count) else { return }
-        works = works.refreshed(with: page.items, reachedEnd: page.items.count >= page.totalRecordCount)
+        guard let api = appState.api, let id = credit.rawId, !works.isEmpty else { return }
+        refreshID += 1
+        let requestID = refreshID
+        guard let page = try? await api.fetchPersonItems(
+            personId: id,
+            includeItemTypes: workTypes,
+            limit: max(works.count, Self.pageSize)
+        ), requestID == refreshID else { return }
+        let isComplete = page.items.count >= page.totalRecordCount
+        works = isComplete ? page.items : works.refreshed(with: page.items, reachedEnd: false)
         totalCount = page.totalRecordCount
+        // The last card is already on screen, so works added meanwhile are not asked for by scrolling.
+        let hadMore = hasMore
+        hasMore = !isComplete
+        if hasMore, !hadMore { await loadMore() }
     }
 
     private func loadMore() async {
@@ -161,10 +178,10 @@ struct PersonDetailView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            var page = try await api.fetchPersonItems(personId: id, includeItemTypes: workTypes, startIndex: works.count)
+            var page = try await api.fetchPersonItems(personId: id, includeItemTypes: workTypes, startIndex: works.count, limit: Self.pageSize)
             if page.totalRecordCount == 0, workTypes == Self.titleTypes {
                 workTypes = "Episode"
-                page = try await api.fetchPersonItems(personId: id, includeItemTypes: workTypes)
+                page = try await api.fetchPersonItems(personId: id, includeItemTypes: workTypes, limit: Self.pageSize)
             }
             let known = Set(works.map(\.id))
             works += page.items.filter { !known.contains($0.id) }

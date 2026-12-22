@@ -602,7 +602,7 @@ public actor OSMAPIClient {
         personId: String,
         includeItemTypes: String,
         startIndex: Int = 0,
-        limit: Int = 42
+        limit: Int
     ) async throws -> OSMItemsPage<OSMMediaItem> {
         let encoded = personId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? personId
         return try await request(
