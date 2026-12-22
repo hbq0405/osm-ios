@@ -224,6 +224,7 @@ public struct OSMPlaybackReportPayload: Sendable, Codable {
     public let isPaused: Bool
     public let audioStreamIndex: Int?
     public let subtitleStreamIndex: Int?
+    public let playedToCompletion: Bool?
 
     enum CodingKeys: String, CodingKey {
         case itemId = "ItemId"
@@ -233,6 +234,7 @@ public struct OSMPlaybackReportPayload: Sendable, Codable {
         case isPaused = "IsPaused"
         case audioStreamIndex = "AudioStreamIndex"
         case subtitleStreamIndex = "SubtitleStreamIndex"
+        case playedToCompletion = "PlayedToCompletion"
     }
 
     public init(
@@ -242,7 +244,8 @@ public struct OSMPlaybackReportPayload: Sendable, Codable {
         positionSeconds: TimeInterval,
         isPaused: Bool,
         audioStreamIndex: Int? = nil,
-        subtitleStreamIndex: Int? = nil
+        subtitleStreamIndex: Int? = nil,
+        playedToCompletion: Bool? = nil
     ) {
         self.itemId = itemId
         self.mediaSourceId = mediaSourceId
@@ -251,6 +254,7 @@ public struct OSMPlaybackReportPayload: Sendable, Codable {
         self.isPaused = isPaused
         self.audioStreamIndex = audioStreamIndex
         self.subtitleStreamIndex = subtitleStreamIndex
+        self.playedToCompletion = playedToCompletion
     }
 }
 

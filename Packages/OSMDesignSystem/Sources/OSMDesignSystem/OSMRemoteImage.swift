@@ -26,6 +26,11 @@ public enum OSMImagePipeline {
         return request
     }
 
+    /// Loads a single image for views that manage their own transitions. `nil` on failure or cancellation.
+    public static func image(for url: URL) async -> PlatformImage? {
+        try? await pipeline.image(for: request(for: url))
+    }
+
     /// Downloads images of upcoming list items to the disk cache at low priority.
     public static func prefetch(_ urls: [URL?]) {
         prefetcher.startPrefetching(with: urls.compactMap { $0.map { request(for: $0) } })

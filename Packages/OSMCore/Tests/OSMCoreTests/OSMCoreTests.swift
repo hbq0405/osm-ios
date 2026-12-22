@@ -685,6 +685,114 @@ struct OSMCoreTests {
         #expect(await store.skipMode(scope: scopeB) == .disabled)
     }
 
+    @Test("Remembers speed, subtitle size and subtitle choice per server and user")
+    func scopedPlayerPreferences() async {
+        let suiteName = "osm.tests.prefs.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let scopeA = OSMPreferenceScope(serverId: "srv-1", serverEntry: "https://a.example", userId: "admin")
+        let scopeB = OSMPreferenceScope(serverId: "srv-1", serverEntry: "https://a.example", userId: "guest")
+
+        let store = OSMPlaybackPreferencesStore(suiteName: suiteName)
+        #expect(await store.playbackRate(scope: scopeA) == 1)
+        #expect(await store.subtitleScale(scope: scopeA) == 1)
+        await store.setPlaybackRate(1.25, scope: scopeA)
+        await store.setSubtitleScale(1.5, scope: scopeA)
+        await store.setSubtitleChoice(.track(language: "chi", label: "简体"), titleId: "series-1", scope: scopeA)
+        await store.setSubtitleChoice(.off, titleId: "series-2", scope: scopeA)
+
+        let reopened = OSMPlaybackPreferencesStore(suiteName: suiteName)
+        #expect(await reopened.playbackRate(scope: scopeA) == 1.25)
+        #expect(await reopened.subtitleScale(scope: scopeA) == 1.5)
+        #expect(await reopened.subtitleChoice(titleId: "series-1", scope: scopeA) == .track(language: "chi", label: "简体"))
+        #expect(await reopened.subtitleChoice(titleId: "series-2", scope: scopeA) == .off)
+        #expect(await reopened.playbackRate(scope: scopeB) == 1)
+        #expect(await reopened.subtitleScale(scope: scopeB) == 1)
+        #expect(await reopened.subtitleChoice(titleId: "series-1", scope: scopeB) == nil)
+    }
+
+    // MARK: - Player: Subtitle Choice, Up Next & Gestures
+
+    @Test("Finds the remembered subtitle in another episode, otherwise keeps the server default")
+    func subtitleChoiceCarriesOver() throws {
+        func source(_ streams: String, defaultIndex: Int, plan: Bool = false) throws -> OSMMediaSource {
+            let translation = plan ? #","SubtitleTranslation":{"Key":"k"}"# : ""
+            let json = #"{"Id":"v","DefaultSubtitleStreamIndex":\#(defaultIndex),"MediaStreams":[\#(streams)]\#(translation)}"#
+            return try JSONDecoder().decode(OSMMediaSource.self, from: Data(json.utf8))
+        }
+        let subs = #"{"Type":"Subtitle","Index":3,"Language":"eng","DisplayTitle":"English"},{"Type":"Subtitle","Index":5,"Language":"chi","DisplayTitle":"繁体"},{"Type":"Subtitle","Index":4,"Language":"chi","DisplayTitle":"简体"}"#
+        let episode = try source(subs, defaultIndex: 3)
+        #expect(episode.initialSubtitle(choice: nil) == .stream(index: 3))
+        #expect(episode.initialSubtitle(choice: .off) == .off)
+        #expect(episode.initialSubtitle(choice: .track(language: "chi", label: "简体")) == .stream(index: 4))
+        #expect(episode.initialSubtitle(choice: .track(language: "chi", label: "双语")) == .stream(index: 5))
+        #expect(episode.initialSubtitle(choice: .track(language: "jpn", label: "日本語")) == .stream(index: 3))
+        #expect(episode.initialSubtitle(choice: .track(language: nil, label: "未知")) == .stream(index: 3))
+        #expect(episode.initialSubtitle(choice: .translation) == .stream(index: 3))
+
+        let translated = try source(subs, defaultIndex: -1, plan: true)
+        #expect(translated.initialSubtitle(choice: nil) == .translation)
+        #expect(translated.initialSubtitle(choice: .off) == .off)
+        #expect(try source(subs, defaultIndex: 3, plan: true).initialSubtitle(choice: .translation) == .translation)
+        #expect(try source("", defaultIndex: -1).initialSubtitle(choice: nil) == nil)
+    }
+
+    @Test("Up next counts down through the credits, can be cancelled and only auto-skip ends early")
+    func upNextCountdown() {
+        let tail = OSMSkipRegion(kind: .credits, label: "片尾", start: 1100, end: 1200)
+        func status(_ countdown: inout OSMUpNextCountdown, _ position: Double, _ mode: OSMSkipMode, tail: OSMSkipRegion? = tail) -> OSMUpNextCountdown.Status {
+            countdown.update(position: position, duration: 1200, tail: tail, skipMode: mode)
+        }
+
+        var button = OSMUpNextCountdown()
+        #expect(status(&button, 1099, .showButton) == .hidden)
+        #expect(status(&button, 1100, .showButton) == .counting(100))
+        #expect(status(&button, 1200, .showButton) == .counting(0))
+        button.cancel()
+        #expect(status(&button, 1150, .showButton) == .hidden)
+        #expect(button.isCancelled)
+        // Going back before the credits offers it again.
+        #expect(status(&button, 900, .showButton) == .hidden)
+        #expect(!button.isCancelled)
+
+        var auto = OSMUpNextCountdown()
+        #expect(status(&auto, 1100, .autoSkip) == .counting(10))
+        #expect(status(&auto, 1106, .autoSkip) == .counting(4))
+        // Seeking further into the credits restarts the delay instead of moving on at once.
+        auto.didSeek()
+        #expect(status(&auto, 1150, .autoSkip) == .counting(10))
+        #expect(status(&auto, 1160, .autoSkip) == .advance)
+        // Too close to the end for the delay: the end of the file moves on.
+        auto.didSeek()
+        #expect(status(&auto, 1195, .autoSkip) == .counting(5))
+        #expect(status(&auto, 1200, .autoSkip) == .counting(0))
+
+        // Without a usable credits marker it only shows for the last seconds.
+        var plain = OSMUpNextCountdown()
+        #expect(status(&plain, 1180, .autoSkip, tail: nil) == .hidden)
+        #expect(status(&plain, 1190, .autoSkip, tail: nil) == .counting(10))
+        var disabled = OSMUpNextCountdown()
+        #expect(status(&disabled, 1150, .disabled) == .hidden)
+        #expect(status(&disabled, 1190, .disabled) == .counting(10))
+        #expect(disabled.update(position: 0, duration: 0, tail: nil, skipMode: .showButton) == .hidden)
+    }
+
+    @Test("Side double taps seek and accumulate, middle double tap toggles playback")
+    func tapInterpretation() {
+        var taps = OSMPlayerTapInterpreter()
+        #expect(taps.tap(.right, at: 0) == .awaitSecondTap)
+        #expect(taps.tap(.right, at: 0.2) == .seek(forward: true, count: 1))
+        #expect(taps.tap(.right, at: 0.8) == .seek(forward: true, count: 2))
+        #expect(taps.tap(.right, at: 1.0) == .seek(forward: true, count: 3))
+        // Another side or a pause starts over.
+        #expect(taps.tap(.left, at: 1.1) == .awaitSecondTap)
+        #expect(taps.tap(.left, at: 1.3) == .seek(forward: false, count: 1))
+        #expect(taps.tap(.left, at: 2.5) == .awaitSecondTap)
+        #expect(taps.tap(.left, at: 2.9) == .awaitSecondTap)
+        #expect(taps.tap(.center, at: 3.0) == .awaitSecondTap)
+        #expect(taps.tap(.center, at: 3.2) == .togglePlayback)
+        #expect(taps.tap(.center, at: 3.4) == .awaitSecondTap)
+    }
+
     // MARK: - 10. Browsing Continuity: Playback Target, User State & Image Cache Isolation
 
     @Test("Image cache keys drop token, host and port but stay isolated per server and user")
@@ -815,6 +923,63 @@ struct OSMAPIClientBrowsingTests {
 
         MockAPIURLProtocol.respond(503, #"{"detail":"x"}"#)
         await #expect(throws: OSMAPIError.self) { _ = try await client.fetchPlaybackTarget(seriesId: "item-1") }
+    }
+
+    @Test("NextEpisode decodes the following episode and an empty result after the last one")
+    func nextEpisode() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"Items":[{"Id":"item-46","Type":"Episode","SeasonId":"item-5"}]}"#)
+        #expect(try await client.fetchNextEpisode(itemId: "item-45")?.id == "item-46")
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Items/item-45/NextEpisode")
+
+        MockAPIURLProtocol.respond(200, #"{"Items":[]}"#)
+        #expect(try await client.fetchNextEpisode(itemId: "item-46") == nil)
+        MockAPIURLProtocol.respond(503, "")
+        await #expect(throws: OSMAPIError.self) { _ = try await client.fetchNextEpisode(itemId: "item-46") }
+    }
+
+    @Test("PreviewThumbnails picks the nearest frame, accepts 204 and keeps the token out of the cache key")
+    func previewThumbnails() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"MediaSourceId":"version-1","AspectRatio":1.5,"IntervalSeconds":10,"Thumbnails":[{"PositionTicks":0,"Index":0,"ImageTag":"h-0"},{"PositionTicks":100000000,"Index":1,"ImageTag":"h-1"},{"PositionTicks":200000000,"Index":2,"ImageTag":"h-2"}]}"#)
+        let previews = try #require(try await client.fetchPreviewThumbnails(itemId: "item-1", mediaSourceId: "version-1"))
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Items/item-1/PreviewThumbnails")
+        #expect(MockAPIURLProtocol.lastRequest?.url?.query == "MediaSourceId=version-1")
+        #expect(previews.aspectRatio == 1.5)
+        #expect(previews.frame(at: -5)?.index == 0)
+        #expect(previews.frame(at: 4)?.index == 0)
+        #expect(previews.frame(at: 6)?.index == 1)
+        #expect(previews.frame(at: 10)?.index == 1)
+        #expect(previews.frame(at: 999)?.index == 2)
+
+        MockAPIURLProtocol.respond(204, "")
+        #expect(try await client.fetchPreviewThumbnails(itemId: "item-1", mediaSourceId: "version-1") == nil)
+
+        func key(_ base: String, _ token: String, _ index: Int) throws -> String {
+            let url = try #require(OSMPlaybackAddressResolver.previewThumbnailURL(
+                serverBaseURL: base, token: token, itemId: "item-1", mediaSourceId: "version-1", frame: previews.frames[index]
+            ))
+            #expect(url.path == "/api/tv/Items/item-1/PreviewThumbnails/\(index)")
+            let scope = OSMPreferenceScope(serverId: "srv-1", serverEntry: base, userId: "u-1")
+            return try #require(OSMImageCacheKey.make(url: url, scope: scope))
+        }
+        let first = try key("https://media.example.com", "secret-token", 1)
+        #expect(!first.contains("secret-token"))
+        #expect(first.contains("tag=h-1"))
+        #expect(try key("https://media.example.com:8443", "other-token", 1) == first)
+        #expect(try key("https://media.example.com", "secret-token", 2) != first)
+    }
+
+    @Test("Stopped report carries completion only when set")
+    func completionPayload() throws {
+        func json(_ completed: Bool?) throws -> String {
+            let payload = OSMPlaybackReportPayload(
+                itemId: "item-1", mediaSourceId: "v", playSessionId: "p", positionSeconds: 5, isPaused: true, playedToCompletion: completed
+            )
+            return String(decoding: try JSONEncoder().encode(payload), as: UTF8.self)
+        }
+        #expect(try json(true).contains(#""PlayedToCompletion":true"#))
+        #expect(try !json(nil).contains("PlayedToCompletion"))
     }
 
     @Test("HideFromResume posts to the user-scoped endpoint and accepts 204")

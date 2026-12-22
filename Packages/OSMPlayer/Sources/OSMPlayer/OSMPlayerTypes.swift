@@ -125,6 +125,8 @@ public protocol OSMPlayerBackendProtocol: AnyObject {
     func seek(to seconds: TimeInterval) async
     func selectAudioTrack(id: Int)
     func selectSubtitleTrack(id: Int?)
+    /// Fetches the opening bytes of a stream that will be loaded later with the same URL and headers.
+    func prewarm(url: URL, httpHeaders: [String: String]) async
 }
 
 /// Abstract API interface for `OSMPlayerSession` playback lifecycle and reporting
@@ -135,6 +137,10 @@ public protocol OSMPlaybackSessionAPI: Sendable {
     var userId: String { get async }
     func currentEndpoint() async throws -> String
     func fetchPlaybackInfo(itemId: String) async throws -> OSMPlaybackInfoResponse
+    func fetchNextEpisode(itemId: String) async throws -> OSMMediaItem?
+    func fetchSeasons(seriesId: String) async throws -> [OSMMediaItem]
+    func fetchEpisodes(seriesId: String, seasonId: String?, startIndex: Int, limit: Int) async throws -> OSMItemsPage<OSMMediaItem>
+    func fetchPreviewThumbnails(itemId: String, mediaSourceId: String) async throws -> OSMPreviewThumbnails?
     func fetchDanmaku(itemId: String, playSessionId: String?) async throws -> OSMDanmakuResponse
     func reportPlaybackStarted(_ payload: OSMPlaybackReportPayload) async
     func reportPlaybackProgress(_ payload: OSMPlaybackReportPayload) async
@@ -142,6 +148,18 @@ public protocol OSMPlaybackSessionAPI: Sendable {
 }
 
 extension OSMAPIClient: OSMPlaybackSessionAPI {}
+
+public enum OSMNextEpisodeState: Equatable, Sendable {
+    case none
+    case loading
+    case available(OSMMediaItem)
+    case failed
+
+    public var episode: OSMMediaItem? {
+        if case .available(let episode) = self { return episode }
+        return nil
+    }
+}
 
 public struct OSMExternalSubtitleRequest: Sendable, Equatable {
     public let url: URL
@@ -160,6 +178,7 @@ public struct OSMPlaybackLoadRequest: Sendable {
     public let httpHeaders: [String: String]
     public let userAgent: String
     public let startPosition: TimeInterval
+    public let rate: Float
     public let initialAudioStreamIndex: Int?
     public let initialSubtitleTrackId: Int?
     public let suppressNativeSubtitles: Bool
@@ -171,6 +190,7 @@ public struct OSMPlaybackLoadRequest: Sendable {
         httpHeaders: [String: String],
         userAgent: String,
         startPosition: TimeInterval = 0,
+        rate: Float = 1,
         initialAudioStreamIndex: Int? = nil,
         initialSubtitleTrackId: Int? = nil,
         suppressNativeSubtitles: Bool = false,
@@ -181,6 +201,7 @@ public struct OSMPlaybackLoadRequest: Sendable {
         self.httpHeaders = httpHeaders
         self.userAgent = userAgent
         self.startPosition = startPosition
+        self.rate = rate
         self.initialAudioStreamIndex = initialAudioStreamIndex
         self.initialSubtitleTrackId = initialSubtitleTrackId
         self.suppressNativeSubtitles = suppressNativeSubtitles

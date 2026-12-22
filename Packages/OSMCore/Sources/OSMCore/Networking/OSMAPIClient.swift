@@ -605,6 +605,13 @@ public actor OSMAPIClient {
         return page.items.first
     }
 
+    /// The next playable episode, continuing into the following season. `nil` after the last one.
+    public func fetchNextEpisode(itemId: String) async throws -> OSMMediaItem? {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        let page: OSMItemsPage<OSMMediaItem> = try await request(method: "GET", path: "/api/tv/Items/\(encoded)/NextEpisode")
+        return page.items.first
+    }
+
     public func fetchSimilarItems(itemId: String, limit: Int = 12) async throws -> [OSMMediaItem] {
         let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
         let page: OSMItemsPage<OSMMediaItem> = try await request(
@@ -648,6 +655,24 @@ public actor OSMAPIClient {
             path: "/api/tv/Items/\(encoded)/PlaybackInfo",
             query: [URLQueryItem(name: "UserId", value: userId)]
         )
+    }
+
+    /// Timeline previews of a media source, or `nil` when the server has not generated any (HTTP 204).
+    public func fetchPreviewThumbnails(itemId: String, mediaSourceId: String) async throws -> OSMPreviewThumbnails? {
+        let encoded = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        let data = try await sendRaw(
+            method: "GET",
+            path: "/api/tv/Items/\(encoded)/PreviewThumbnails",
+            query: [URLQueryItem(name: "MediaSourceId", value: mediaSourceId)],
+            bodyData: nil,
+            authenticated: true
+        )
+        guard !data.isEmpty else { return nil }
+        do {
+            return try decoder.decode(OSMPreviewThumbnails.self, from: data)
+        } catch {
+            throw OSMAPIError.decodingError(error.localizedDescription)
+        }
     }
 
     public func fetchDanmaku(itemId: String, playSessionId: String? = nil) async throws -> OSMDanmakuResponse {

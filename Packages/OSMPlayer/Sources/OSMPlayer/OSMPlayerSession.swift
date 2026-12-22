@@ -12,6 +12,7 @@ import SwiftUI
 /// - `etkn-tv` per-season audio track ordinal locking
 /// - Live subtitle translation + danmaku overlay coordination
 /// - Server playback start / progress / stop reporting
+/// - Continuous playback: previous / next episode, up-next countdown, and version switching in place
 @MainActor
 @Observable
 public final class OSMPlayerSession {
@@ -50,10 +51,19 @@ public final class OSMPlayerSession {
     public private(set) var activeSkipRegion: OSMSkipRegion?
     public private(set) var skipToastMessage: String?
 
+    public private(set) var nextEpisode: OSMNextEpisodeState = .none
+    public private(set) var previousEpisode: OSMMediaItem?
+    /// Seconds until the next episode starts, while its countdown is offered.
+    public private(set) var upNextSeconds: Int?
+    public private(set) var previewThumbnails: OSMPreviewThumbnails?
+    /// Keeps the countdown from moving on under the user's finger.
+    public private(set) var isScrubbing = false
+    public private(set) var isFillingScreen = false
+
     public private(set) var danmakuComments: [OSMDanmakuComment] = []
     public var danmakuConfig = OSMDanmakuConfig()
-    public var skipMode: OSMSkipMode = .showButton
-    public var subtitleScale: Double = 1.0
+    public private(set) var skipMode: OSMSkipMode = .showButton
+    public private(set) var subtitleScale: Double = 1.0
     public var subtitleOffsetSeconds: TimeInterval = 0
     /// Called after a `Stopped` report has been delivered, i.e. once the server knows the final position.
     public var onStopReported: (@MainActor () -> Void)?
@@ -69,10 +79,40 @@ public final class OSMPlayerSession {
         var hasReportedStart: Bool
     }
 
+    /// Everything needed to open another item, version or retry without going back to the presenting view.
+    private struct Environment {
+        let api: any OSMPlaybackSessionAPI
+        let prefs: OSMPlaybackPreferencesStore
+        let scope: OSMPreferenceScope
+    }
+
+    private struct PreparedPlayback {
+        let itemId: String
+        let info: OSMPlaybackInfoResponse
+    }
+
+    private static let prewarmLead: TimeInterval = 120
+
     private let backend: (any OSMPlayerBackendProtocol)?
     private let subtitleTranslation = OSMSubtitleTranslationController()
-    private var prefs: OSMPlaybackPreferencesStore?
-    private var preferenceScope: OSMPreferenceScope = .global
+    private var environment: Environment?
+    private var openTask: Task<Void, Never>?
+    private var requestedSourceId: String?
+    /// Latest position per item played in this session: the server may not have committed it yet when the
+    /// user comes back to that episode.
+    private var positions: [String: TimeInterval] = [:]
+    private var backendStatus: OSMPlaybackStatus = .idle
+    private var backendLoadGeneration: UInt64 = 0
+    private var seekTarget: TimeInterval?
+    private var nextLookup: Task<Void, Never>?
+    private var seekGeneration: UInt64 = 0
+    private var externalSubtitleStreams: [OSMMediaStream] = []
+    private var upNext = OSMUpNextCountdown()
+    private var prepared: PreparedPlayback?
+    private var hasPreparedNext = false
+    private var seasonEpisodes: [OSMMediaItem] = []
+    private var reportTask: Task<Void, Never>?
+    private var pendingReports = 0
     private var activeReportContext: ActiveReportContext?
     private var loadGeneration: UInt64 = 0
     private var danmakuTask: Task<Void, Never>?
@@ -142,28 +182,69 @@ public final class OSMPlayerSession {
 
     // MARK: - Load & Lifecycle
 
-    public func open(
+    public func start(
         item: OSMMediaItem,
         api: any OSMPlaybackSessionAPI,
         prefs: OSMPlaybackPreferencesStore,
         preferenceScope: OSMPreferenceScope = .global,
         preferredSourceId: String? = nil,
         startFromBeginning: Bool = false
-    ) async {
+    ) {
+        environment = Environment(api: api, prefs: prefs, scope: preferenceScope)
+        launch(item, sourceId: preferredSourceId, startPosition: startFromBeginning ? 0 : nil)
+    }
+
+    /// Opens the current item again after a failure, where it stopped.
+    public func retry() {
+        guard let item else { return }
+        launch(item, sourceId: requestedSourceId, startPosition: activeReportContext == nil ? positions[item.id] : currentTime)
+    }
+
+    public func replay() {
+        guard let item else { return }
+        launch(item, sourceId: requestedSourceId, startPosition: 0)
+    }
+
+    /// Continues in another version of the same item from the current position.
+    public func switchSource(to sourceId: String) {
+        guard let item, sourceId != activeSource?.id || activeReportContext == nil else { return }
+        launch(item, sourceId: sourceId, startPosition: activeReportContext == nil ? positions[item.id] : currentTime)
+    }
+
+    /// Replaces the current item in place. Leaving an episode during its credits counts as having finished it.
+    public func play(_ episode: OSMMediaItem) {
+        let finished = upNextSeconds != nil || chapterLayout.tail.map { currentTime >= $0.start } == true
+        stopAndReportNonBlocking(completed: finished)
+        launch(episode, sourceId: nil, startPosition: nil)
+    }
+
+    private func launch(_ item: OSMMediaItem, sourceId: String?, startPosition: TimeInterval?) {
+        openTask?.cancel()
         // Consume any prior session synchronously and fire its Stopped report without blocking the new open.
         stopAndReportNonBlocking()
+        status = .loading
+        openTask = Task { await open(item: item, preferredSourceId: sourceId, startPosition: startPosition) }
+    }
+
+    private func open(item: OSMMediaItem, preferredSourceId: String?, startPosition: TimeInterval?) async {
+        guard let environment, !Task.isCancelled else { return }
+        let api = environment.api
+        let prefs = environment.prefs
+        let preferenceScope = environment.scope
 
         loadGeneration &+= 1
         let gen = loadGeneration
 
-        self.prefs = prefs
-        self.preferenceScope = preferenceScope
+        var startPos = startPosition ?? positions[item.id] ?? item.resumePositionSeconds
+        positions[item.id] = startPos
+        let isSameItem = self.item?.id == item.id
         self.item = item
+        self.requestedSourceId = preferredSourceId
         self.sources = []
         self.activeSource = nil
         self.playSessionId = ""
-        self.currentTime = 0
-        self.duration = 0
+        self.currentTime = startPos
+        self.duration = item.durationSeconds
         self.status = .loading
         self.diagnostics = OSMPlayerDiagnostics()
         self.autoSkippedKeys = []
@@ -171,7 +252,13 @@ public final class OSMPlayerSession {
         self.subtitleCues = []
         self.subtitleOffsetSeconds = 0
         self.activeSkipRegion = nil
+        self.chapterLayout = OSMChapterLayout()
         self.subtitleTranslation.reset()
+        self.previewThumbnails = nil
+        self.upNext = OSMUpNextCountdown()
+        self.hasPreparedNext = false
+        let prepared = self.prepared
+        self.prepared = nil
 
         guard let backend else {
             self.status = .failed("播放器硬解引擎初始化失败")
@@ -181,9 +268,21 @@ public final class OSMPlayerSession {
         let resolvedSkipMode = await prefs.skipMode(scope: preferenceScope)
         guard self.loadGeneration == gen, !Task.isCancelled else { return }
         self.skipMode = resolvedSkipMode
+        self.playbackRate = await prefs.playbackRate(scope: preferenceScope)
+        self.subtitleScale = await prefs.subtitleScale(scope: preferenceScope)
+        let subtitleChoice = await prefs.subtitleChoice(titleId: item.seriesId ?? item.id, scope: preferenceScope)
+        guard self.loadGeneration == gen, !Task.isCancelled else { return }
+        if !isSameItem || nextEpisode.episode == nil {
+            lookUpNeighbors(of: item)
+        }
 
         do {
-            let playbackInfo = try await api.fetchPlaybackInfo(itemId: item.id)
+            let playbackInfo: OSMPlaybackInfoResponse
+            if let prepared, prepared.itemId == item.id {
+                playbackInfo = prepared.info
+            } else {
+                playbackInfo = try await api.fetchPlaybackInfo(itemId: item.id)
+            }
             guard self.loadGeneration == gen, !Task.isCancelled else { return }
 
             guard let source = playbackInfo.mediaSources.first(where: { $0.id == preferredSourceId })
@@ -191,6 +290,12 @@ public final class OSMPlayerSession {
                 self.status = .failed("没有可播放版本")
                 return
             }
+            // Known before anything can fail, so that another version can still be picked then.
+            self.sources = playbackInfo.mediaSources
+            self.activeSource = source
+            let approxDuration = Double(source.runTimeTicks ?? item.runTimeTicks ?? 0) / 10_000_000.0
+            // Another version may be shorter than the position carried over.
+            if approxDuration > 1 { startPos = min(startPos, approxDuration - 1) }
 
             let endpoint = try await api.currentEndpoint()
             guard self.loadGeneration == gen, !Task.isCancelled else { return }
@@ -199,11 +304,8 @@ public final class OSMPlayerSession {
             let userId = await api.userId
             guard self.loadGeneration == gen, !Task.isCancelled else { return }
 
-            let streamURL = try OSMPlaybackAddressResolver.resolveStreamURL(
-                source: source,
-                serverBaseURL: endpoint,
-                token: token,
-                userId: userId
+            let (streamURL, headers) = try Self.stream(
+                for: source, endpoint: endpoint, token: token, userId: userId, identity: api.identity
             )
 
             // Resolve per-season audio ordinal lock (`etkn-tv` contract), partitioned by account scope.
@@ -216,36 +318,37 @@ public final class OSMPlayerSession {
             guard self.loadGeneration == gen, !Task.isCancelled else { return }
 
             // Collect external sidecar subtitles from OSM MediaStreams
-            let externalSubs: [OSMExternalSubtitleRequest] = source.subtitleStreams
-                .filter(\.isExternal)
-                .compactMap { stream in
-                    guard let raw = stream.deliveryUrl,
-                          let subURL = try? OSMPlaybackAddressResolver.resolveSubtitleURL(
-                            rawPath: raw,
-                            serverBaseURL: endpoint,
-                            token: token
-                          ) else { return nil }
-                    return OSMExternalSubtitleRequest(url: subURL, title: stream.formattedLabel, language: stream.language)
-                }
+            var externalSubs: [OSMExternalSubtitleRequest] = []
+            var externalStreams: [OSMMediaStream] = []
+            for stream in source.subtitleStreams where stream.isExternal {
+                guard let raw = stream.deliveryUrl,
+                      let subURL = try? OSMPlaybackAddressResolver.resolveSubtitleURL(
+                        rawPath: raw,
+                        serverBaseURL: endpoint,
+                        token: token
+                      ) else { continue }
+                externalSubs.append(OSMExternalSubtitleRequest(url: subURL, title: stream.formattedLabel, language: stream.language))
+                externalStreams.append(stream)
+            }
+            self.externalSubtitleStreams = externalStreams
 
-            let startPos = startFromBeginning ? 0 : item.resumePositionSeconds
-            // Origin-isolated headers: external ISO targets receive only non-sensitive User-Agent.
-            let headers = OSMPlaybackAddressResolver.mediaRequestHeaders(
-                for: streamURL,
-                serverBaseURL: endpoint,
-                identity: api.identity,
-                token: token
-            )
             let translationPlan = source.subtitleTranslation
-            let hasDefaultSubtitle = (source.defaultSubtitleStreamIndex ?? -1) >= 0
-            let autoEnableTranslation = (translationPlan != nil && !(translationPlan?.key.isEmpty ?? true) && !hasDefaultSubtitle)
+            let subtitle = source.initialSubtitle(choice: subtitleChoice)
+            let autoEnableTranslation = subtitle == .translation
+            var initialSubtitleTrackId: Int?
+            if case .stream(let index) = subtitle {
+                // The engine numbers external subtitles by their order in the load request.
+                if let ordinal = externalStreams.firstIndex(where: { $0.index == index }) {
+                    initialSubtitleTrackId = AetherPlayerBackend.externalSubtitleTrackIDBase + ordinal
+                } else if !source.subtitleStreams.contains(where: { $0.index == index && $0.isExternal }) {
+                    initialSubtitleTrackId = index
+                }
+            }
             if autoEnableTranslation, let savedOffsetMs = translationPlan?.subtitleOffsetMs {
                 self.subtitleOffsetSeconds = Double(savedOffsetMs) / 1000.0
             }
 
-            self.sources = playbackInfo.mediaSources
             self.playSessionId = playbackInfo.playSessionId
-            self.activeSource = source
             if let v = source.videoStream, let w = v.width, let h = v.height, w > 0, h > 0 {
                 self.videoPresentationSize = CGSize(width: CGFloat(w), height: CGFloat(h))
             } else {
@@ -257,16 +360,17 @@ public final class OSMPlayerSession {
                 httpHeaders: headers,
                 userAgent: api.identity.userAgent,
                 startPosition: startPos,
+                rate: playbackRate,
                 initialAudioStreamIndex: audioPick.streamIndex,
-                initialSubtitleTrackId: autoEnableTranslation ? nil : source.defaultSubtitleStreamIndex,
-                suppressNativeSubtitles: autoEnableTranslation,
+                initialSubtitleTrackId: initialSubtitleTrackId,
+                suppressNativeSubtitles: autoEnableTranslation || subtitle == .off,
                 blurayPlaylist: source.blurayPlaylist,
                 externalSubtitles: externalSubs
             )
 
             let chapters = source.chapters ?? item.chapters ?? []
-            let approxDuration = Double(source.runTimeTicks ?? item.runTimeTicks ?? 0) / 10_000_000.0
             self.chapterLayout = OSMChapterLayout.resolve(chapters: chapters, duration: approxDuration)
+            self.duration = approxDuration
 
             // Attach live subtitle translation when using a concrete OSMAPIClient
             if let concreteAPI = api as? OSMAPIClient {
@@ -295,11 +399,13 @@ public final class OSMPlayerSession {
                 }
             }
 
+            backendLoadGeneration = gen
             try await backend.load(request)
 
             // Verify this load has not been superseded or stopped while backend was preparing.
             guard self.loadGeneration == gen, !Task.isCancelled else {
-                backend.stop()
+                // A newer load already owns the backend: stopping here would kill it.
+                if backendLoadGeneration == gen { backend.stop() }
                 return
             }
 
@@ -313,13 +419,159 @@ public final class OSMPlayerSession {
             )
             self.activeReportContext = context
             self.currentTime = startPos
-            await reportStart(context: context, positionSeconds: startPos)
+            // The speed may have been changed while loading.
+            if playbackRate != request.rate { backend.setRate(playbackRate) }
+            reportStart(context: context, positionSeconds: startPos)
+            // Whatever the backend reported while loading was held back.
+            if backendStatus != .idle { handleStatusUpdate(backendStatus) }
+
+            let previews = try? await api.fetchPreviewThumbnails(itemId: item.id, mediaSourceId: source.id)
+            guard self.loadGeneration == gen else { return }
+            self.previewThumbnails = previews ?? nil
         } catch is CancellationError {
             // Navigation or retry superseded this load; do not surface as failure.
         } catch {
             guard self.loadGeneration == gen, !Task.isCancelled else { return }
             self.status = .failed(error.localizedDescription)
         }
+    }
+
+    /// The next episode must be prewarmed with exactly the URL and headers it is loaded with later.
+    private static func stream(
+        for source: OSMMediaSource,
+        endpoint: String,
+        token: String,
+        userId: String,
+        identity: OSMClientIdentity
+    ) throws -> (url: URL, headers: [String: String]) {
+        let url = try OSMPlaybackAddressResolver.resolveStreamURL(
+            source: source,
+            serverBaseURL: endpoint,
+            token: token,
+            userId: userId
+        )
+        // Origin-isolated headers: external ISO targets receive only non-sensitive User-Agent.
+        let headers = OSMPlaybackAddressResolver.mediaRequestHeaders(
+            for: url,
+            serverBaseURL: endpoint,
+            identity: identity,
+            token: token
+        )
+        return (url, headers)
+    }
+
+    // MARK: - Continuous Playback
+
+    private func lookUpNeighbors(of item: OSMMediaItem) {
+        previousEpisode = nil
+        nextEpisode = .none
+        guard item.type == "Episode" else { return }
+        nextEpisode = .loading
+        nextLookup = Task { await lookUpNext(of: item) }
+        Task { await lookUpPrevious(of: item) }
+    }
+
+    private func lookUpNext(of item: OSMMediaItem) async {
+        guard let api = environment?.api, self.item?.id == item.id else { return }
+        nextEpisode = .loading
+        let result: OSMNextEpisodeState
+        do {
+            result = try await api.fetchNextEpisode(itemId: item.id).map { .available($0) } ?? .none
+        } catch {
+            result = .failed
+        }
+        guard self.item?.id == item.id else { return }
+        nextEpisode = result
+    }
+
+    private func lookUpPrevious(of item: OSMMediaItem) async {
+        guard let api = environment?.api, let seriesId = item.seriesId,
+              let seasonId = item.seasonId ?? item.parentId else { return }
+        if !seasonEpisodes.contains(where: { $0.id == item.id }) {
+            guard let page = try? await api.fetchEpisodes(seriesId: seriesId, seasonId: seasonId, startIndex: 0, limit: 100),
+                  self.item?.id == item.id else { return }
+            seasonEpisodes = page.items
+        }
+        guard let index = seasonEpisodes.firstIndex(where: { $0.id == item.id }) else { return }
+        if let previous = seasonEpisodes[..<index].last(where: \.isPlayable) {
+            previousEpisode = previous
+            return
+        }
+        // First episode of a season: the last one of the season before, leaving specials alone.
+        guard let number = item.parentIndexNumber, number > 1,
+              let seasons = try? await api.fetchSeasons(seriesId: seriesId),
+              let season = seasons.last(where: { (1..<number).contains($0.indexNumber ?? 0) }),
+              let page = try? await api.fetchEpisodes(seriesId: seriesId, seasonId: season.id, startIndex: 0, limit: 100),
+              self.item?.id == item.id else { return }
+        previousEpisode = page.items.last(where: \.isPlayable)
+    }
+
+    public func cancelUpNext() {
+        upNext.cancel()
+        upNextSeconds = nil
+    }
+
+    /// Looks the next episode up again after a failure and plays it.
+    public func retryNextEpisode() {
+        upNext = OSMUpNextCountdown()
+        let gen = loadGeneration
+        Task { await advance(generation: gen) }
+    }
+
+    /// Ends the current item as watched, then moves on unless the user cancelled that.
+    private func finish() {
+        stopAndReportNonBlocking(completed: true)
+        status = .ended
+        guard !upNext.isCancelled else { return }
+        let gen = loadGeneration
+        Task { await advance(generation: gen) }
+    }
+
+    private func advance(generation gen: UInt64) async {
+        guard let item, loadGeneration == gen else { return }
+        if nextEpisode == .loading { await nextLookup?.value }
+        if nextEpisode == .failed { await lookUpNext(of: item) }
+        guard loadGeneration == gen, let episode = nextEpisode.episode else { return }
+        launch(episode, sourceId: nil, startPosition: nil)
+    }
+
+    private func updateUpNext() {
+        guard status.isPlaying else { return }
+        if !hasPreparedNext, nextEpisode != .loading, duration > 0, currentTime >= (chapterLayout.tail?.start ?? duration) - Self.prewarmLead {
+            hasPreparedNext = true
+            Task { await prepareNext() }
+        }
+        guard !isScrubbing else { return }
+        guard nextEpisode.episode != nil else {
+            if upNextSeconds != nil { upNextSeconds = nil }
+            return
+        }
+        switch upNext.update(position: currentTime, duration: duration, tail: chapterLayout.tail, skipMode: skipMode) {
+        case .hidden:
+            if upNextSeconds != nil { upNextSeconds = nil }
+        case .counting(let remaining):
+            let seconds = Int((remaining / Double(max(0.5, playbackRate))).rounded(.up))
+            if upNextSeconds != seconds { upNextSeconds = seconds }
+        case .advance:
+            finish()
+        }
+    }
+
+    /// Resolves the next episode's stream ahead of time and warms its first bytes.
+    private func prepareNext() async {
+        guard let api = environment?.api, let item, let backend else { return }
+        if nextEpisode == .failed { await lookUpNext(of: item) }
+        guard let episode = nextEpisode.episode,
+              let info = try? await api.fetchPlaybackInfo(itemId: episode.id),
+              let source = info.mediaSources.first,
+              let endpoint = try? await api.currentEndpoint() else { return }
+        let token = await api.accessToken
+        let userId = await api.userId
+        guard self.item?.id == item.id, activeReportContext != nil else { return }
+        prepared = PreparedPlayback(itemId: episode.id, info: info)
+        guard !source.isISO,
+              let stream = try? Self.stream(for: source, endpoint: endpoint, token: token, userId: userId, identity: api.identity) else { return }
+        await backend.prewarm(url: stream.url, httpHeaders: stream.headers)
     }
 
     // MARK: - Transport Controls
@@ -329,10 +581,41 @@ public final class OSMPlayerSession {
     }
 
     public func seek(to seconds: TimeInterval) async {
-        let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
+        guard activeReportContext != nil else { return }
+        // Parking exactly on the last frame would neither play on nor count as ended.
+        let clamped = max(0, min(seconds, duration > 1 ? duration - 1 : seconds))
+        seekGeneration &+= 1
+        let generation = seekGeneration
+        seekTarget = clamped
         currentTime = clamped
+        upNext.didSeek()
+        upNextSeconds = nil
         subtitleTranslation.notifySeek(to: clamped)
         await backend?.seek(to: clamped)
+        if seekGeneration == generation { seekTarget = nil }
+    }
+
+    /// Whether the current item has finished loading and accepts seeks.
+    public var canSeek: Bool { activeReportContext != nil }
+
+    public func beginScrubbing() {
+        isScrubbing = true
+    }
+
+    /// Ends a drag at its target; `nil` discards it.
+    public func endScrubbing(at target: TimeInterval?) {
+        isScrubbing = false
+        guard activeReportContext != nil, backendStatus == .ended else {
+            if let target { Task { await seek(to: target) } }
+            return
+        }
+        // Playback ran out during the drag. The engine cannot seek any more, only load again.
+        guard let item, let target, target < duration - 1 else {
+            finish()
+            return
+        }
+        currentTime = target
+        launch(item, sourceId: requestedSourceId, startPosition: target)
     }
 
     public func seekRelative(_ delta: TimeInterval) async {
@@ -342,6 +625,27 @@ public final class OSMPlayerSession {
     public func setRate(_ rate: Float) {
         playbackRate = rate
         backend?.setRate(rate)
+        if let environment {
+            Task { await environment.prefs.setPlaybackRate(rate, scope: environment.scope) }
+        }
+    }
+
+    /// Temporary 2x speed while the finger is held down; the chosen speed is kept.
+    public func setSpeedBoost(_ active: Bool) {
+        backend?.setRate(active ? 2 : playbackRate)
+    }
+
+    public func setFillsScreen(_ fills: Bool) {
+        isFillingScreen = fills
+        aetherBackend?.setFillsScreen(fills)
+    }
+
+    public func previewStill(at seconds: TimeInterval) async -> CGImage? {
+        await aetherBackend?.scrubStill(at: seconds)
+    }
+
+    public func endPreview() {
+        Task { await aetherBackend?.releaseScrubStills() }
     }
 
     public func selectAudioTrack(id: Int) {
@@ -349,9 +653,10 @@ public final class OSMPlayerSession {
         // Save per-season audio ordinal lock (`etkn-tv` behavior), partitioned by account scope
         if let item, let seriesId = item.seriesId, let season = item.parentIndexNumber,
            let ordinal = audioTracks.firstIndex(where: { $0.id == id }),
-           let prefs {
-            let scope = preferenceScope
-            Task { await prefs.lockAudioOrdinal(ordinal, seriesId: seriesId, seasonNumber: season, scope: scope) }
+           let environment {
+            Task {
+                await environment.prefs.lockAudioOrdinal(ordinal, seriesId: seriesId, seasonNumber: season, scope: environment.scope)
+            }
         }
     }
 
@@ -359,6 +664,7 @@ public final class OSMPlayerSession {
         guard subtitleTranslation.isAvailable else { return }
         backend?.selectSubtitleTrack(id: nil)
         activeSubtitleTrackId = nil
+        rememberSubtitle(.translation)
         subtitleTranslation.setEnabled(true)
         subtitleTranslation.updatePlaybackPosition(currentTime: currentTime, offsetSeconds: subtitleOffsetSeconds)
     }
@@ -366,6 +672,24 @@ public final class OSMPlayerSession {
     public func selectSubtitleTrack(id: Int?) {
         subtitleTranslation.setEnabled(false)
         backend?.selectSubtitleTrack(id: id)
+        guard let id, id >= 0 else {
+            rememberSubtitle(.off)
+            return
+        }
+        let ordinal = id - AetherPlayerBackend.externalSubtitleTrackIDBase
+        let stream = externalSubtitleStreams.indices.contains(ordinal)
+            ? externalSubtitleStreams[ordinal]
+            : activeSource?.subtitleStreams.first { !$0.isExternal && $0.index == id }
+        if let stream {
+            rememberSubtitle(.track(language: stream.language, label: stream.formattedLabel))
+        }
+    }
+
+    private func rememberSubtitle(_ choice: OSMSubtitleChoice) {
+        guard let item, let environment else { return }
+        Task {
+            await environment.prefs.setSubtitleChoice(choice, titleId: item.seriesId ?? item.id, scope: environment.scope)
+        }
     }
 
     public func adjustSubtitleOffset(deltaSeconds: TimeInterval) {
@@ -375,10 +699,18 @@ public final class OSMPlayerSession {
 
     public func setSubtitleScale(_ scale: Double) {
         subtitleScale = max(0.6, min(1.8, scale))
+        if let environment {
+            let scale = subtitleScale
+            Task { await environment.prefs.setSubtitleScale(scale, scope: environment.scope) }
+        }
     }
 
     public func skipActiveSegment() async {
         guard let region = activeSkipRegion else { return }
+        if region.end >= duration {
+            finish()
+            return
+        }
         await seek(to: region.end)
         skipToastMessage = region.noticeLabel
         activeSkipRegion = nil
@@ -392,25 +724,37 @@ public final class OSMPlayerSession {
         }
     }
 
+    /// Ends the session for good, e.g. when the player is dismissed.
+    public func stop() {
+        openTask?.cancel()
+        openTask = nil
+        stopAndReportNonBlocking()
+    }
+
     /// Synchronously consumes the active playback session and sends at most one `Stopped` report
-    /// in the background so UI dismissal or reopening another stream is never blocked by network latency.
-    public func stopAndReportNonBlocking() {
-        guard let pending = consumeActiveSessionAndStop() else { return }
+    /// in the background so UI dismissal or opening another stream is never blocked by network latency.
+    private func stopAndReportNonBlocking(completed: Bool = false) {
+        guard let pending = consumeActiveSessionAndStop(completed: completed) else { return }
         let onStopReported = onStopReported
-        Task {
+        enqueueReport {
             await pending.api.reportPlaybackStopped(pending.payload)
-            onStopReported?()
+            await onStopReported?()
         }
     }
 
-    /// Synchronously consumes the active playback session before any `await`, guaranteeing
-    /// at-most-once `Stopped` reporting only for sessions that actually reported `Started`.
-    public func stopAndReport() async {
-        guard let pending = consumeActiveSessionAndStop() else { return }
-        await pending.api.reportPlaybackStopped(pending.payload)
+    /// Delivers reports one after another, so that a slow `Stopped` of the previous episode can neither arrive
+    /// after the next one has started nor be overtaken by a late progress report.
+    private func enqueueReport(_ send: @escaping @Sendable () async -> Void) {
+        let previous = reportTask
+        pendingReports += 1
+        reportTask = Task {
+            await previous?.value
+            await send()
+            pendingReports -= 1
+        }
     }
 
-    private func consumeActiveSessionAndStop() -> (api: any OSMPlaybackSessionAPI, payload: OSMPlaybackReportPayload)? {
+    private func consumeActiveSessionAndStop(completed: Bool) -> (api: any OSMPlaybackSessionAPI, payload: OSMPlaybackReportPayload)? {
         // Invalidate any in-flight open/danmaku work before touching state.
         loadGeneration &+= 1
         danmakuTask?.cancel()
@@ -420,8 +764,14 @@ public final class OSMPlayerSession {
         activeReportContext = nil
 
         let pos = currentTime
+        if let consumed {
+            positions[consumed.itemId] = completed || (duration > 0 && pos >= duration * 0.9) ? 0 : pos
+        }
+        seekGeneration &+= 1
+        seekTarget = nil
+        upNextSeconds = nil
         let reportedAudio = activeAudioTrackId
-        let reportedSubtitle: Int? = isSubtitleTranslationActive ? -2 : activeSubtitleTrackId
+        let reportedSubtitle = reportedSubtitleIndex
 
         subtitleTranslation.reset()
         backend?.stop()
@@ -447,7 +797,8 @@ public final class OSMPlayerSession {
             positionSeconds: pos,
             isPaused: true,
             audioStreamIndex: reportedAudio,
-            subtitleStreamIndex: reportedSubtitle
+            subtitleStreamIndex: reportedSubtitle,
+            playedToCompletion: completed ? true : nil
         )
         return (consumed.api, payload)
     }
@@ -455,24 +806,21 @@ public final class OSMPlayerSession {
     // MARK: - Internal State Updates & Progress Reporting
 
     private func handleStatusUpdate(_ newStatus: OSMPlaybackStatus) {
+        backendStatus = newStatus
+        // Without an active item these are leftovers of the previous one, or progress of a load still running.
+        guard activeReportContext != nil else { return }
         if newStatus == .ended {
-            // Consume session synchronously so subsequent view dismissal cannot emit a duplicate Stopped report.
-            stopAndReportNonBlocking()
-            status = .ended
-            return
-        }
-        guard activeReportContext != nil || status == .loading else {
+            if !isScrubbing { finish() }
             return
         }
         status = newStatus
         if newStatus == .paused {
-            Task { await reportProgress(force: true) }
+            reportProgress()
         }
     }
 
     private func handleTimeUpdate(time: TimeInterval, duration: TimeInterval) {
-        guard activeReportContext != nil || status == .loading else { return }
-        self.currentTime = time
+        guard activeReportContext != nil else { return }
         if duration > 0 && abs(duration - self.duration) > 0.5 {
             self.duration = duration
             if let source = activeSource {
@@ -480,6 +828,10 @@ public final class OSMPlayerSession {
                 self.chapterLayout = OSMChapterLayout.resolve(chapters: chapters, duration: duration)
             }
         }
+
+        // Until a seek lands, the clock still ticks at the old position.
+        guard seekTarget == nil else { return }
+        self.currentTime = time
 
         subtitleTranslation.updatePlaybackPosition(
             currentTime: time,
@@ -489,7 +841,7 @@ public final class OSMPlayerSession {
         // Evaluate Intro / Commercial / Credits / Preview skip region
         if skipMode != .disabled, duration > 0 {
             let segment = chapterLayout.activeSegment(at: time, duration: duration)
-            self.activeSkipRegion = segment
+            if activeSkipRegion != segment { activeSkipRegion = segment }
             if skipMode == .autoSkip, let segment, segment.kind != .credits && segment.kind != .preview {
                 let key = "\(segment.kind.rawValue)-\(Int(segment.start))"
                 if !autoSkippedKeys.contains(key) {
@@ -497,48 +849,55 @@ public final class OSMPlayerSession {
                     Task { await self.skipActiveSegment() }
                 }
             }
-        } else {
+        } else if activeSkipRegion != nil {
             self.activeSkipRegion = nil
         }
 
         // Report progress every 10 seconds while playing
-        if status.isPlaying, Date().timeIntervalSince(lastProgressReportDate) >= 10 {
-            Task { await reportProgress(force: false) }
+        if status.isPlaying, pendingReports == 0, Date().timeIntervalSince(lastProgressReportDate) >= 10 {
+            reportProgress()
         }
+
+        updateUpNext()
     }
 
-    private func reportStart(context: ActiveReportContext, positionSeconds: TimeInterval) async {
+    /// The server's stream index: external subtitles carry an engine-specific track id.
+    private var reportedSubtitleIndex: Int? {
+        if isSubtitleTranslationActive { return -2 }
+        guard let id = activeSubtitleTrackId else { return nil }
+        let ordinal = id - AetherPlayerBackend.externalSubtitleTrackIDBase
+        return externalSubtitleStreams.indices.contains(ordinal) ? externalSubtitleStreams[ordinal].index : id
+    }
+
+    private func reportStart(context: ActiveReportContext, positionSeconds: TimeInterval) {
         guard !context.playSessionId.isEmpty else { return }
         lastProgressReportDate = Date()
-        await context.api.reportPlaybackStarted(
-            OSMPlaybackReportPayload(
-                itemId: context.itemId,
-                mediaSourceId: context.mediaSourceId,
-                playSessionId: context.playSessionId,
-                positionSeconds: positionSeconds,
-                isPaused: false,
-                audioStreamIndex: activeAudioTrackId,
-                subtitleStreamIndex: isSubtitleTranslationActive ? -2 : activeSubtitleTrackId
-            )
+        let payload = OSMPlaybackReportPayload(
+            itemId: context.itemId,
+            mediaSourceId: context.mediaSourceId,
+            playSessionId: context.playSessionId,
+            positionSeconds: positionSeconds,
+            isPaused: false,
+            audioStreamIndex: activeAudioTrackId,
+            subtitleStreamIndex: reportedSubtitleIndex
         )
+        enqueueReport { await context.api.reportPlaybackStarted(payload) }
     }
 
-    private func reportProgress(force: Bool) async {
+    private func reportProgress() {
         guard let context = activeReportContext,
               context.hasReportedStart,
               !context.playSessionId.isEmpty else { return }
-        if !force && Date().timeIntervalSince(lastProgressReportDate) < 9 { return }
         lastProgressReportDate = Date()
-        await context.api.reportPlaybackProgress(
-            OSMPlaybackReportPayload(
-                itemId: context.itemId,
-                mediaSourceId: context.mediaSourceId,
-                playSessionId: context.playSessionId,
-                positionSeconds: currentTime,
-                isPaused: !status.isPlaying,
-                audioStreamIndex: activeAudioTrackId,
-                subtitleStreamIndex: isSubtitleTranslationActive ? -2 : activeSubtitleTrackId
-            )
+        let payload = OSMPlaybackReportPayload(
+            itemId: context.itemId,
+            mediaSourceId: context.mediaSourceId,
+            playSessionId: context.playSessionId,
+            positionSeconds: currentTime,
+            isPaused: !status.isPlaying,
+            audioStreamIndex: activeAudioTrackId,
+            subtitleStreamIndex: reportedSubtitleIndex
         )
+        enqueueReport { await context.api.reportPlaybackProgress(payload) }
     }
 }

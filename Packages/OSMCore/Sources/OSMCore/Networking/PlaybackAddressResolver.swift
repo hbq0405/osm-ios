@@ -199,6 +199,27 @@ public enum OSMPlaybackAddressResolver {
         return nil
     }
 
+    public static func previewThumbnailURL(
+        serverBaseURL: String,
+        token: String,
+        itemId: String,
+        mediaSourceId: String,
+        frame: OSMPreviewThumbnails.Frame
+    ) -> URL? {
+        let base = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        let encodedId = itemId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? itemId
+        var comps = URLComponents(string: "\(base)/api/tv/Items/\(encodedId)/PreviewThumbnails/\(frame.index)")
+        var query = [
+            URLQueryItem(name: "MediaSourceId", value: mediaSourceId),
+            URLQueryItem(name: "tag", value: frame.imageTag)
+        ]
+        if !token.isEmpty {
+            query.append(URLQueryItem(name: "X-Emby-Token", value: token))
+        }
+        comps?.queryItems = query
+        return comps?.url
+    }
+
     public static func musicGroupArtworkURL(
         serverBaseURL: String,
         token: String,

@@ -14,6 +14,8 @@ import SwiftUI
 /// - Live `$activeVideoDecoder` & `$activeAudioDecoder` stats readout
 @MainActor
 public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
+    static let externalSubtitleTrackIDBase = AetherEngine.externalSubtitleTrackIDBase
+
     public let engine: AetherEngine
 
     public var onStatusChange: ((OSMPlaybackStatus) -> Void)?
@@ -133,7 +135,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
                     title: $0.name,
                     language: $0.language,
                     codec: $0.codec,
-                    isExternal: $0.id >= AetherEngine.externalSubtitleTrackIDBase
+                    isExternal: $0.id >= Self.externalSubtitleTrackIDBase
                 )
             }
             self.onTracksChange?(audioList, activeAudio, subList, activeSub)
@@ -199,6 +201,8 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     public func load(_ request: OSMPlaybackLoadRequest) async throws {
         diagnostics = OSMPlayerDiagnostics()
         onDiagnosticsChange?(diagnostics)
+        currentTimeValue = request.startPosition
+        currentDuration = 0
 
         var options = LoadOptions()
         options.httpHeaders = request.httpHeaders
@@ -219,6 +223,8 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         if request.suppressNativeSubtitles {
             engine.clearSubtitle()
         }
+        // The speed belongs to the loaded item: the engine falls back to 1x on every new load.
+        if request.rate != 1 { engine.setRate(request.rate) }
         engine.play()
     }
 
@@ -248,8 +254,22 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         engine.selectSidecarSubtitle(url: url, httpHeaders: httpHeaders)
     }
 
-    public static func prewarmNextEpisode(url: URL, httpHeaders: [String: String]) async {
+    public func prewarm(url: URL, httpHeaders: [String: String]) async {
         _ = await AetherEngine.prewarm(url: url, httpHeaders: httpHeaders)
+    }
+
+    public func setFillsScreen(_ fills: Bool) {
+        engine.videoGravity = fills ? .resizeAspectFill : .resizeAspect
+    }
+
+    /// Decodes a still from data the engine already holds. `nil` when that position is not cached.
+    public func scrubStill(at seconds: TimeInterval) async -> CGImage? {
+        guard engine.supportsCacheBackedStills else { return nil }
+        return await engine.scrubThumbnail(atSeconds: seconds)
+    }
+
+    public func releaseScrubStills() async {
+        await engine.releaseScrubPreviewDecoders()
     }
 
     private static func formatVideoRange(_ format: VideoFormat) -> String {

@@ -10,6 +10,7 @@ public struct OSMSubtitleOverlayView: View {
     public let scale: Double
     public let bottomPadding: CGFloat
     public let videoSize: CGSize
+    public let fillsScreen: Bool
 
     public init(
         cues: [OSMRenderedSubtitleCue],
@@ -17,7 +18,8 @@ public struct OSMSubtitleOverlayView: View {
         offsetSeconds: TimeInterval = 0,
         scale: Double = 1.0,
         bottomPadding: CGFloat = 28,
-        videoSize: CGSize = .zero
+        videoSize: CGSize = .zero,
+        fillsScreen: Bool = false
     ) {
         self.cues = cues
         self.currentTime = currentTime
@@ -25,6 +27,7 @@ public struct OSMSubtitleOverlayView: View {
         self.scale = scale
         self.bottomPadding = bottomPadding
         self.videoSize = videoSize
+        self.fillsScreen = fillsScreen
     }
 
     private var activeCues: [OSMRenderedSubtitleCue] {
@@ -114,9 +117,10 @@ public struct OSMSubtitleOverlayView: View {
         let effectiveVideo = (videoSize.width > 0 && videoSize.height > 0)
             ? videoSize
             : CGSize(width: 16, height: 9)
-        let fitScale = min(container.width / effectiveVideo.width, container.height / effectiveVideo.height)
-        let w = effectiveVideo.width * fitScale
-        let h = effectiveVideo.height * fitScale
+        let scales = [container.width / effectiveVideo.width, container.height / effectiveVideo.height]
+        let videoScale = (fillsScreen ? scales.max() : scales.min()) ?? 1
+        let w = effectiveVideo.width * videoScale
+        let h = effectiveVideo.height * videoScale
         return CGRect(
             x: (container.width - w) / 2,
             y: (container.height - h) / 2,
