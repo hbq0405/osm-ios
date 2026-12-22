@@ -167,9 +167,17 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
         OSMNowPlayingCenter.shared.release(self)
     }
 
-    /// A video has started to play.
+    /// A video has been opened or has started to play.
     func yieldToVideo() {
         if isPlaying { pause() }
+        guard isLoading else { return }
+        // Would start by itself and pause the video. The play button loads the track again.
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+        consumeActiveContextAndReportStopped(positionSeconds: currentTime)
+        teardownPlayer()
+        isLoading = false
     }
 
     public func nextTrack(fromCompletion: Bool = false) {

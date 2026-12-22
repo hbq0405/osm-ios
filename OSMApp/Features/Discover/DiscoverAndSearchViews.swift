@@ -134,7 +134,7 @@ struct GlobalSearchSheet: View {
         }
         .osmActionNotice()
         .osmPlayerCover(inSearch: true)
-        .onChange(of: appState.activePlayback?.id) { _, playbackID in
+        .onChange(of: appState.videoPlayback?.id) { _, playbackID in
             if playbackID != nil { recordHistory() }
         }
         .onDisappear {

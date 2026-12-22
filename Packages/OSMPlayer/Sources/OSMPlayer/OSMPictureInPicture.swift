@@ -121,6 +121,11 @@ public final class OSMPictureInPicture: NSObject, AVPictureInPictureControllerDe
         (layer as? AVPlayerLayer)?.isReadyForDisplay ?? (layer as? AVSampleBufferDisplayLayer)?.isReadyForDisplay ?? false
     }
 
+    private var isPictureInWindow: Bool {
+        guard let layer else { return false }
+        return sequence(first: layer, next: \.superlayer).contains { $0.delegate is UIWindow }
+    }
+
     private func didEnd() {
         guard isActive else { return }
         isActive = false
@@ -165,11 +170,16 @@ public final class OSMPictureInPicture: NSObject, AVPictureInPictureControllerDe
         _ controller: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
+        nonisolated(unsafe) let completionHandler = completionHandler
         MainActor.assumeIsolated {
             pendingEnd = nil
             onRestore?()
+            // The window flies back to the picture, which is only there once SwiftUI has built the page.
+            Task {
+                for _ in 0..<20 where !isPictureInWindow { try? await Task.sleep(for: .milliseconds(50)) }
+                completionHandler(true)
+            }
         }
-        completionHandler(true)
     }
 
     nonisolated public func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {

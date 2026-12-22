@@ -59,11 +59,17 @@ public final class OSMDanmakuCanvas: UIView {
 
     override public func layoutSubviews() {
         super.layoutSubviews()
-        guard danmakuView.frame != bounds || danmakuView.paddingTop != safeAreaInsets.top else { return }
-        danmakuView.frame = bounds
-        danmakuView.paddingTop = safeAreaInsets.top
-        danmakuView.layoutIfNeeded()
-        layOut()
+        let isResized = danmakuView.frame != bounds
+        // The room for a status bar that comes and goes with the controls is kept, or every tap would shuffle the rows.
+        let top = isResized ? safeAreaInsets.top : max(danmakuView.paddingTop, safeAreaInsets.top)
+        guard isResized || danmakuView.paddingTop != top else { return }
+        // Pausing would stop the animation of a rotation half way and leave the rows on top of each other.
+        UIView.performWithoutAnimation {
+            danmakuView.frame = bounds
+            danmakuView.paddingTop = top
+            danmakuView.layoutIfNeeded()
+            layOut()
+        }
     }
 
     func show(_ newTimeline: OSMDanmakuTimeline, settings newSettings: OSMDanmakuSettings, at newMoment: Moment) {

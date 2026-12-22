@@ -1,6 +1,6 @@
 import Foundation
 
-public struct OSMDanmakuComment: Sendable, Decodable, Equatable {
+public struct OSMDanmakuComment: Sendable, Decodable, Hashable {
     /// Seconds from the start of the video.
     public let time: TimeInterval
     /// 1 moves across the picture, 4 stands at the bottom, 5 at the top.
@@ -119,7 +119,9 @@ public struct OSMDanmakuTimeline: Sendable {
 
     public mutating func insert(_ new: [OSMDanmakuComment], windowStart: TimeInterval) {
         guard loaded.insert(Int(windowStart / Self.windowLength)).inserted else { return }
-        comments = (comments + new).sorted { $0.time < $1.time }
+        // Each window starts with the last seconds of the one before it.
+        let known = Set(comments)
+        comments = (comments + new.filter { !known.contains($0) }).sorted { $0.time < $1.time }
     }
 
     /// The comments later than `start` and not later than `end`.

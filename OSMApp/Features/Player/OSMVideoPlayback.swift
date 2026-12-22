@@ -97,6 +97,8 @@ public final class OSMVideoPlayback: Identifiable, OSMNowPlayingOwner {
     }
 
     private func didFinish() {
+        // There is nothing left to control, unless the page starts it again.
+        OSMNowPlayingCenter.shared.release(self)
         guard let pictureInPicture, pictureInPicture.isActive else { return }
         if isPagePresented || session.nextEpisode != .none {
             // The page offers what to do next.

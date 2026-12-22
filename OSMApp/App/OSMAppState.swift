@@ -398,9 +398,7 @@ public final class OSMAppState {
             musicPlayer.play(track: item, in: [item], appState: self)
             return
         }
-        if musicPlayer.isPlaying {
-            musicPlayer.pause()
-        }
+        musicPlayer.yieldToVideo()
         closeVideo()
         let playback = OSMVideoPlayback(
             launch: OSMPlaybackLaunch(item: item, preferredSourceId: sourceId, startFromBeginning: startFromBeginning),

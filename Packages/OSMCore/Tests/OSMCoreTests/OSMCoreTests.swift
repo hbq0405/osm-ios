@@ -973,6 +973,15 @@ struct OSMDanmakuTests {
         #expect(timeline.comments.map(\.time) == [3, 125, 200])
     }
 
+    @Test("Shows a comment once that two windows contain")
+    func overlappingWindows() {
+        var timeline = OSMDanmakuTimeline()
+        timeline.insert(comments(110, 125), windowStart: 120)
+        #expect(timeline.comments.map(\.time) == [110, 125])
+        timeline.insert(comments(3, 110), windowStart: 0)
+        #expect(timeline.comments.map(\.time) == [3, 110, 125])
+    }
+
     @Test("Hands out each comment once as time goes on")
     func due() {
         var timeline = OSMDanmakuTimeline()

@@ -50,6 +50,10 @@ public final class OSMDanmaku {
     public func setEnabled(_ enabled: Bool) {
         hasBeenSwitched = true
         isEnabled = enabled
+        // What the server answered with the other setting does not count any more.
+        loadTask?.cancel()
+        loadTask = nil
+        absence = nil
         saveSwitch()
     }
 
@@ -65,9 +69,10 @@ public final class OSMDanmaku {
         guard let api, let prefs else { return }
         let scope = scope, isOn = isEnabled
         saveTask = Task { [saveTask] in
-            await saveTask?.value
             await prefs.setDanmakuSwitch(OSMDanmakuSwitch(isOn: isOn, isSynced: false), scope: scope)
-            guard (try? await api.setDanmakuEnabled(isOn)) != nil else { return }
+            await saveTask?.value
+            // Meanwhile it may have been switched again.
+            guard isEnabled == isOn, (try? await api.setDanmakuEnabled(isOn)) != nil, isEnabled == isOn else { return }
             await prefs.setDanmakuSwitch(OSMDanmakuSwitch(isOn: isOn, isSynced: true), scope: scope)
         }
     }
@@ -92,7 +97,10 @@ public final class OSMDanmaku {
         guard isEnabled, absence == nil, loadTask == nil, let api, let itemId, Date() >= retryDate,
               let start = timeline.missingWindow(at: time, duration: duration) else { return }
         let playSessionId = playSessionId
-        loadTask = Task { [weak self] in
+        loadTask = Task { [weak self, saveTask] in
+            // The server refuses danmaku until it knows that they have been switched on.
+            await saveTask?.value
+            guard !Task.isCancelled else { return }
             let response = try? await api.fetchDanmaku(itemId: itemId, playSessionId: playSessionId, start: start)
             guard let self, !Task.isCancelled else { return }
             loadTask = nil
