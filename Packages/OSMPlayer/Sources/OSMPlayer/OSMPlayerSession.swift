@@ -601,23 +601,30 @@ public final class OSMPlayerSession {
         trackChangesAfterRestore = []
         let gen = loadGeneration
         restoreTask = Task {
-            // The engine keeps reconnecting for minutes. Offer a retry long before that; if the video does come back
-            // after all, its status replaces the failure.
-            let patience = Task {
-                try await Task.sleep(for: .seconds(Self.restorePatience))
-                if loadGeneration == gen { status = .failed("服务器没有响应") }
-            }
-            defer { patience.cancel() }
             do {
-                try await backend.restoreAfterBackground()
-                patience.cancel()
-                guard loadGeneration == gen else { return }
-                // First of all: changing the audio track rebuilds the video again, from where it is by then.
-                while let target = seekTarget {
-                    await backend.seek(to: target)
+                // Again if the user leaves during the seek for long enough to have the video released once more.
+                repeat {
+                    // The engine keeps reconnecting for minutes. Offer a retry long before that; if the video does come
+                    // back after all, its status replaces the failure. Time spent outside the app does not count.
+                    let patience = Task {
+                        var waited: TimeInterval = 0
+                        while waited < Self.restorePatience {
+                            try await Task.sleep(for: .seconds(1))
+                            waited = AetherPlayerBackend.isAppActive ? waited + 1 : 0
+                        }
+                        if loadGeneration == gen { status = .failed("服务器没有响应") }
+                    }
+                    defer { patience.cancel() }
+                    try await backend.restoreAfterBackground()
+                    patience.cancel()
                     guard loadGeneration == gen else { return }
-                    if seekTarget == target { seekTarget = nil }
-                }
+                    // First of all: changing the audio track rebuilds the video again, from where it is by then.
+                    while !backend.needsRestore, let target = seekTarget {
+                        await backend.seek(to: target)
+                        guard loadGeneration == gen else { return }
+                        if seekTarget == target, !backend.needsRestore { seekTarget = nil }
+                    }
+                } while backend.needsRestore
                 isRestoring = false
                 for change in trackChangesAfterRestore { change() }
                 // The speed belongs to the loaded item, see `load`.

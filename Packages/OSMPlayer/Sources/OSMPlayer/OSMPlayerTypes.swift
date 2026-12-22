@@ -181,11 +181,11 @@ public struct OSMPlaybackLoadRequest: Sendable {
     public let url: URL
     public let httpHeaders: [String: String]
     public let userAgent: String
-    public let startPosition: TimeInterval
+    public internal(set) var startPosition: TimeInterval
     public let rate: Float
-    public let initialAudioStreamIndex: Int?
-    public let initialSubtitleTrackId: Int?
-    public let suppressNativeSubtitles: Bool
+    public internal(set) var initialAudioStreamIndex: Int?
+    public internal(set) var initialSubtitleTrackId: Int?
+    public internal(set) var suppressNativeSubtitles: Bool
     public let blurayPlaylist: Int?
     public let externalSubtitles: [OSMExternalSubtitleRequest]
 

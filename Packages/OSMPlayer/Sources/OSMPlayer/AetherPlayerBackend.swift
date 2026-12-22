@@ -34,6 +34,10 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     private var currentTimeValue: TimeInterval = 0
     private var restoreGeneration = 0
     private var isRestoring = false
+    /// How often the app went to the background.
+    private var departures = 0
+    private var loadedRequest: OSMPlaybackLoadRequest?
+    private var activeTracks: (audio: Int?, subtitle: Int?)
 
     /// While the video is released in the background and rebuilt afterwards the engine publishes empty tracks, a zero
     /// clock and passing states. None of that is playback the session should follow.
@@ -47,6 +51,12 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     }
 
     private func bindPublishers() {
+        #if canImport(UIKit)
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in self?.departures += 1 }
+            .store(in: &cancellables)
+        #endif
+
         engine.$state
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in
@@ -193,6 +203,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
                 isExternal: $0.id >= Self.externalSubtitleTrackIDBase
             )
         }
+        activeTracks = (activeAudio, activeSub)
         onTracksChange?(audioList, activeAudio, subList, activeSub)
     }
 
@@ -215,22 +226,35 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         restoreGeneration += 1
         let generation = restoreGeneration
         isRestoring = true
+        func isCurrent() -> Bool { generation == restoreGeneration && !Task.isCancelled }
         var failure: Error?
-        do {
-            try await engine.reloadAtCurrentPosition { $0.autoplay = false }
-            // A paused load returns before there is a picture. In the background none may come at all.
-            while generation == restoreGeneration {
-                if case .error(let message) = engine.state {
-                    failure = OSMPlaybackRestoreError(errorDescription: message)
-                    break
+        var departure: Int
+        repeat {
+            while isCurrent(), !Self.isAppActive { try? await Task.sleep(for: .milliseconds(50)) }
+            departure = departures
+            let loadFailed = failure != nil
+            failure = nil
+            do {
+                if loadFailed {
+                    try await reopenWhereReleased()
+                } else {
+                    try await engine.reloadAtCurrentPosition { $0.autoplay = false }
                 }
-                if engine.state != .loading, engine.state != .seeking,
-                   engine.hasFirstFrameReadyForDisplay || Self.isInBackground { break }
-                try await Task.sleep(for: .milliseconds(50))
+                // A paused load returns before there is a picture.
+                while isCurrent(), !engine.needsForegroundVideoRestore {
+                    if case .error(let message) = engine.state {
+                        failure = OSMPlaybackRestoreError(errorDescription: message)
+                        break
+                    }
+                    if engine.state != .loading, engine.state != .seeking,
+                       engine.hasFirstFrameReadyForDisplay, Self.isAppActive { break }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            } catch {
+                failure = error
             }
-        } catch {
-            failure = error
-        }
+            // Leaving again takes the video, or its connection, away from the rebuild: start over once back.
+        } while isCurrent() && departures != departure && (failure != nil || engine.needsForegroundVideoRestore)
         // Let everything the rebuild published on the main queue pass before listening again.
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
@@ -246,11 +270,21 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         onStatusChange?(Self.status(for: engine.state))
     }
 
-    private static var isInBackground: Bool {
+    /// A load that failed leaves the engine without position and tracks to rebuild from.
+    private func reopenWhereReleased() async throws {
+        guard var request = loadedRequest else { return }
+        request.startPosition = currentTimeValue
+        request.initialAudioStreamIndex = activeTracks.audio
+        request.initialSubtitleTrackId = activeTracks.subtitle
+        request.suppressNativeSubtitles = activeTracks.subtitle == nil
+        try await open(request, autoplay: false)
+    }
+
+    static var isAppActive: Bool {
         #if canImport(UIKit)
-        UIApplication.shared.applicationState == .background
+        UIApplication.shared.applicationState == .active
         #else
-        false
+        true
         #endif
     }
 
@@ -266,8 +300,17 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         onDiagnosticsChange?(diagnostics)
         currentTimeValue = request.startPosition
         currentDuration = 0
+        loadedRequest = request
 
+        try await open(request)
+        // The speed belongs to the loaded item: the engine falls back to 1x on every new load.
+        if request.rate != 1 { engine.setRate(request.rate) }
+        engine.play()
+    }
+
+    private func open(_ request: OSMPlaybackLoadRequest, autoplay: Bool = true) async throws {
         var options = LoadOptions()
+        options.autoplay = autoplay
         options.httpHeaders = request.httpHeaders
         if !request.suppressNativeSubtitles, let subId = request.initialSubtitleTrackId, subId >= 0 {
             options.initialSubtitleTrackID = subId
@@ -286,9 +329,6 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         if request.suppressNativeSubtitles {
             engine.clearSubtitle()
         }
-        // The speed belongs to the loaded item: the engine falls back to 1x on every new load.
-        if request.rate != 1 { engine.setRate(request.rate) }
-        engine.play()
     }
 
     public func play() { engine.play() }
