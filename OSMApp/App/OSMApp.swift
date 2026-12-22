@@ -108,11 +108,11 @@ private struct OSMPlayerCoverModifier: ViewModifier {
         content.fullScreenCover(item: Binding(
             get: { appState.searchPresented == inSearch ? appState.activePlayback : nil },
             set: { appState.activePlayback = $0 }
-        )) { launch in
-            OSMFullScreenPlayerView(launch: launch)
+        )) { playback in
+            OSMFullScreenPlayerView(playback: playback)
                 // Started from a search result's menu while the keyboard is up, the controls would stay raised.
                 .ignoresSafeArea(.keyboard)
-                .id(launch.id)
+                .id(playback.id)
                 .environment(appState)
         }
     }

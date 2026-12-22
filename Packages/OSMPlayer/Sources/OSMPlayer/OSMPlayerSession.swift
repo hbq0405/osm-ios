@@ -2,6 +2,9 @@ import Foundation
 import Observation
 import OSMCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Unified `@MainActor @Observable` playback coordinator powered by **AetherEngine**
 /// (VideoToolbox HW decode + native Dolby Vision/HDR + Dolby Atmos + Blu-ray ISO).
@@ -63,6 +66,7 @@ public final class OSMPlayerSession {
     /// What the play button was last set to during that rebuild.
     public private(set) var playsAfterRestore = false
 
+    public private(set) var airPlayPicture: OSMAirPlayPicture = .followsSound
     public private(set) var danmakuComments: [OSMDanmakuComment] = []
     public var danmakuConfig = OSMDanmakuConfig()
     public private(set) var skipMode: OSMSkipMode = .showButton
@@ -70,6 +74,8 @@ public final class OSMPlayerSession {
     public var subtitleOffsetSeconds: TimeInterval = 0
     /// Called after a `Stopped` report has been delivered, i.e. once the server knows the final position.
     public var onStopReported: (@MainActor () -> Void)?
+    /// Called when an item has ended and no other one follows by itself.
+    public var onFinished: (@MainActor () -> Void)?
 
     public let aetherBackend: AetherPlayerBackend?
 
@@ -96,6 +102,8 @@ public final class OSMPlayerSession {
 
     private static let prewarmLead: TimeInterval = 120
     private static let restorePatience: TimeInterval = 20
+    /// How long before its end an episode gives way to the next one while that has to replace it in place.
+    private static let inPlaceLead: TimeInterval = 1
 
     private let backend: (any OSMPlayerBackendProtocol)?
     private let subtitleTranslation = OSMSubtitleTranslationController()
@@ -184,6 +192,9 @@ public final class OSMPlayerSession {
             guard let self, size.width > 0, size.height > 0 else { return }
             self.videoPresentationSize = size
         }
+        backend?.onAirPlayPictureChange = { [weak self] picture in
+            self?.airPlayPicture = picture
+        }
     }
 
     // MARK: - Load & Lifecycle
@@ -220,16 +231,20 @@ public final class OSMPlayerSession {
     /// Replaces the current item in place. Leaving an episode during its credits counts as having finished it.
     public func play(_ episode: OSMMediaItem) {
         let finished = upNextSeconds != nil || chapterLayout.tail.map { currentTime >= $0.start } == true
-        stopAndReportNonBlocking(completed: finished)
+        stopAndReportNonBlocking(completed: finished, forNextItem: true)
         launch(episode, sourceId: nil, startPosition: nil)
     }
 
     private func launch(_ item: OSMMediaItem, sourceId: String?, startPosition: TimeInterval?) {
         openTask?.cancel()
         // Consume any prior session synchronously and fire its Stopped report without blocking the new open.
-        stopAndReportNonBlocking()
+        stopAndReportNonBlocking(forNextItem: true)
         status = .loading
-        openTask = Task { await open(item: item, preferredSourceId: sourceId, startPosition: startPosition) }
+        openTask = Task {
+            let endBackgroundTime = beginBackgroundTime()
+            defer { endBackgroundTime() }
+            await open(item: item, preferredSourceId: sourceId, startPosition: startPosition)
+        }
     }
 
     private func open(item: OSMMediaItem, preferredSourceId: String?, startPosition: TimeInterval?) async {
@@ -293,7 +308,7 @@ public final class OSMPlayerSession {
 
             guard let source = playbackInfo.mediaSources.first(where: { $0.id == preferredSourceId })
                     ?? playbackInfo.mediaSources.first else {
-                self.status = .failed("没有可播放版本")
+                self.failToOpen("没有可播放版本")
                 return
             }
             // Known before anything can fail, so that another version can still be picked then.
@@ -438,8 +453,29 @@ public final class OSMPlayerSession {
             // Navigation or retry superseded this load; do not surface as failure.
         } catch {
             guard self.loadGeneration == gen, !Task.isCancelled else { return }
-            self.status = .failed(error.localizedDescription)
+            failToOpen(error.localizedDescription)
         }
+    }
+
+    private func failToOpen(_ message: String) {
+        // The previous item may still be running, see `replacesItemInPlace`.
+        backend?.stop()
+        status = .failed(message)
+    }
+
+    /// Keeps the app from being suspended while it prepares playback in the background, until the result is called.
+    private func beginBackgroundTime() -> () -> Void {
+        #if canImport(UIKit)
+        var identifier = UIBackgroundTaskIdentifier.invalid
+        let end: @MainActor @Sendable () -> Void = {
+            UIApplication.shared.endBackgroundTask(identifier)
+            identifier = .invalid
+        }
+        identifier = UIApplication.shared.beginBackgroundTask(expirationHandler: end)
+        return end
+        #else
+        return {}
+        #endif
     }
 
     /// The next episode must be prewarmed with exactly the URL and headers it is loaded with later.
@@ -526,9 +562,13 @@ public final class OSMPlayerSession {
 
     /// Ends the current item as watched, then moves on unless the user cancelled that.
     private func finish() {
-        stopAndReportNonBlocking(completed: true)
+        let continues = !upNext.isCancelled && nextEpisode != .none
+        stopAndReportNonBlocking(completed: true, forNextItem: continues)
         status = .ended
-        guard !upNext.isCancelled else { return }
+        guard continues else {
+            onFinished?()
+            return
+        }
         let gen = loadGeneration
         Task { await advance(generation: gen) }
     }
@@ -537,7 +577,12 @@ public final class OSMPlayerSession {
         guard let item, loadGeneration == gen else { return }
         if nextEpisode == .loading { await nextLookup?.value }
         if nextEpisode == .failed { await lookUpNext(of: item) }
-        guard loadGeneration == gen, let episode = nextEpisode.episode else { return }
+        guard loadGeneration == gen else { return }
+        guard let episode = nextEpisode.episode else {
+            backend?.stop()
+            onFinished?()
+            return
+        }
         launch(episode, sourceId: nil, startPosition: nil)
     }
 
@@ -555,6 +600,8 @@ public final class OSMPlayerSession {
         switch upNext.update(position: currentTime, duration: duration, tail: chapterLayout.tail, skipMode: skipMode) {
         case .hidden:
             if upNextSeconds != nil { upNextSeconds = nil }
+        case .counting(let remaining) where remaining < Self.inPlaceLead && backend?.replacesItemInPlace == true:
+            finish()
         case .counting(let remaining):
             let seconds = Int((remaining / Double(max(0.5, playbackRate))).rounded(.up))
             if upNextSeconds != seconds { upNextSeconds = seconds }
@@ -592,6 +639,21 @@ public final class OSMPlayerSession {
         }
     }
 
+    public func play() {
+        guard isRestoring || backend?.needsRestore == true else {
+            backend?.play()
+            return
+        }
+        // From the lock screen, say: the sound is wanted now, the picture can wait.
+        if AetherPlayerBackend.isAppInBackground { backend?.restoresInBackground = true }
+        playsAfterRestore = true
+        restoreAfterBackground(thenPlay: true)
+    }
+
+    public func pause() {
+        if isRestoring { playsAfterRestore = false } else { backend?.pause() }
+    }
+
     /// Brings back a video the engine released while the app was in the background: paused where it was, or playing if
     /// the user asks for that before it is ready. Does nothing when nothing was released.
     public func restoreAfterBackground(thenPlay: Bool = false) {
@@ -601,6 +663,8 @@ public final class OSMPlayerSession {
         trackChangesAfterRestore = []
         let gen = loadGeneration
         restoreTask = Task {
+            let endBackgroundTime = beginBackgroundTime()
+            defer { endBackgroundTime() }
             do {
                 // Again if the user leaves during the seek for long enough to have the video released once more.
                 repeat {
@@ -793,10 +857,15 @@ public final class OSMPlayerSession {
         stopAndReportNonBlocking()
     }
 
+    /// Returns once every report so far has been delivered.
+    public func reportsDelivered() async {
+        await reportTask?.value
+    }
+
     /// Synchronously consumes the active playback session and sends at most one `Stopped` report
     /// in the background so UI dismissal or opening another stream is never blocked by network latency.
-    private func stopAndReportNonBlocking(completed: Bool = false) {
-        guard let pending = consumeActiveSessionAndStop(completed: completed) else { return }
+    private func stopAndReportNonBlocking(completed: Bool = false, forNextItem: Bool = false) {
+        guard let pending = consumeActiveSessionAndStop(completed: completed, forNextItem: forNextItem) else { return }
         let onStopReported = onStopReported
         enqueueReport {
             await pending.api.reportPlaybackStopped(pending.payload)
@@ -816,7 +885,9 @@ public final class OSMPlayerSession {
         }
     }
 
-    private func consumeActiveSessionAndStop(completed: Bool) -> (api: any OSMPlaybackSessionAPI, payload: OSMPlaybackReportPayload)? {
+    private func consumeActiveSessionAndStop(
+        completed: Bool, forNextItem: Bool
+    ) -> (api: any OSMPlaybackSessionAPI, payload: OSMPlaybackReportPayload)? {
         // Invalidate any in-flight open/danmaku work before touching state.
         loadGeneration &+= 1
         danmakuTask?.cancel()
@@ -839,7 +910,7 @@ public final class OSMPlayerSession {
         let reportedSubtitle = reportedSubtitleIndex
 
         subtitleTranslation.reset()
-        backend?.stop()
+        if !(forNextItem && backend?.replacesItemInPlace == true) { backend?.stop() }
         status = .idle
         activeSkipRegion = nil
         subtitleCues = []

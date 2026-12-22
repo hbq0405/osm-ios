@@ -27,6 +27,8 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     public var onTracksChange: (([OSMPlayerTrack], Int?, [OSMPlayerTrack], Int?) -> Void)?
     public var onSubtitleCuesChange: (([OSMRenderedSubtitleCue]) -> Void)?
     public var onVideoSizeChange: ((CGSize) -> Void)?
+    public var onAirPlayPictureChange: ((OSMAirPlayPicture) -> Void)?
+    public var restoresInBackground = false
 
     private var cancellables: Set<AnyCancellable> = []
     private var diagnostics = OSMPlayerDiagnostics()
@@ -188,6 +190,13 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
             }
         }
         .store(in: &cancellables)
+
+        Publishers.CombineLatest(engine.$airPlayPictureStaysLocal, engine.$airPlayPictureCanMoveToReceiver)
+            .map { staysLocal, canMove in !staysLocal ? OSMAirPlayPicture.followsSound : canMove ? .canMove : .staysHere }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.onAirPlayPictureChange?($0) }
+            .store(in: &cancellables)
     }
 
     private func publishTracks(_ audios: [TrackInfo], _ activeAudio: Int?, _ subs: [TrackInfo], _ activeSub: Int?) {
@@ -230,7 +239,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         var failure: Error?
         var departure: Int
         repeat {
-            while isCurrent(), !Self.isAppActive { try? await Task.sleep(for: .milliseconds(50)) }
+            while isCurrent(), !Self.isAppActive, !restoresInBackground { try? await Task.sleep(for: .milliseconds(50)) }
             departure = departures
             let loadFailed = failure != nil
             failure = nil
@@ -247,7 +256,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
                         break
                     }
                     if engine.state != .loading, engine.state != .seeking,
-                       engine.hasFirstFrameReadyForDisplay, Self.isAppActive { break }
+                       restoresInBackground || engine.hasFirstFrameReadyForDisplay && Self.isAppActive { break }
                     try await Task.sleep(for: .milliseconds(50))
                 }
             } catch {
@@ -261,6 +270,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         }
         guard generation == restoreGeneration else { throw CancellationError() }
         isRestoring = false
+        restoresInBackground = false
         if let failure { throw failure }
 
         currentTimeValue = engine.currentTime
@@ -288,10 +298,21 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         #endif
     }
 
+    static var isAppInBackground: Bool {
+        #if canImport(UIKit)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
+
+    public var replacesItemInPlace: Bool { engine.pictureInPictureActive || Self.isAppInBackground }
+
     /// A new load or a stop takes over from a restore still running.
     private func abandonRestore() {
         restoreGeneration += 1
         isRestoring = false
+        restoresInBackground = false
     }
 
     public func load(_ request: OSMPlaybackLoadRequest) async throws {
@@ -312,6 +333,9 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         var options = LoadOptions()
         options.autoplay = autoplay
         options.httpHeaders = request.httpHeaders
+        // The app's own subtitles reach neither the Picture in Picture window nor an AirPlay receiver.
+        options.prepareNativeSubtitles = true
+        options.transcodesVideoForAirPlayReceiver = true
         if !request.suppressNativeSubtitles, let subId = request.initialSubtitleTrackId, subId >= 0 {
             options.initialSubtitleTrackID = subId
         }
@@ -329,6 +353,13 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         if request.suppressNativeSubtitles {
             engine.clearSubtitle()
         }
+        // Asked for when Picture in Picture started, but it ends with the item.
+        if engine.pictureInPictureActive { engine.setNativeSubtitleRendering(true) }
+    }
+
+    /// The system does not tell a TV from a speaker, so the user does.
+    public func showPictureOnAirPlayReceiver() {
+        engine.setAirPlayReceiverShowsVideo(true)
     }
 
     public func play() { engine.play() }

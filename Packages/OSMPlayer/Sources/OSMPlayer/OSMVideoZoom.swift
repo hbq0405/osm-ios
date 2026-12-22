@@ -20,6 +20,8 @@ public final class OSMVideoZoom: NSObject, UIScrollViewDelegate {
     @ObservationIgnored fileprivate let scrollView = OSMZoomScrollView()
     @ObservationIgnored fileprivate let playerView = AetherPlayerView()
     @ObservationIgnored fileprivate weak var engine: AetherEngine?
+    /// Pages showing the picture. For a moment there are two when the page is reopened while it is still closing.
+    @ObservationIgnored fileprivate var pages = 0
     @ObservationIgnored private var geometry = OSMVideoZoomGeometry(container: .zero, video: .zero)
     @ObservationIgnored private var videoSize: CGSize = .zero
     @ObservationIgnored private var isPinching = false
@@ -156,6 +158,7 @@ public struct OSMAetherVideoSurface: UIViewRepresentable {
 
     public func makeUIView(context: Context) -> UIScrollView {
         zoom.engine = backend.engine
+        zoom.pages += 1
         backend.engine.bind(view: zoom.playerView)
         return zoom.scrollView
     }
@@ -165,7 +168,10 @@ public struct OSMAetherVideoSurface: UIViewRepresentable {
     }
 
     public static func dismantleUIView(_ uiView: UIScrollView, coordinator: OSMVideoZoom) {
-        coordinator.engine?.unbind(view: coordinator.playerView)
+        coordinator.pages -= 1
+        // The Picture in Picture window shows this view's layer after the page is gone.
+        guard coordinator.pages == 0, let engine = coordinator.engine, !engine.pictureInPictureActive else { return }
+        engine.unbind(view: coordinator.playerView)
     }
 }
 #endif

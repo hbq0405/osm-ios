@@ -106,7 +106,10 @@ public final class OSMAppState {
 
     public var selectedTab: OSMRootTab = .home
     public var searchPresented = false
-    public var activePlayback: OSMPlaybackLaunch?
+    /// The video being played, on the player page or in Picture in Picture.
+    public private(set) var videoPlayback: OSMVideoPlayback?
+    /// The video whose player page is open.
+    public var activePlayback: OSMVideoPlayback?
     public var activeWebBridge: OSMWebBridgeDestination?
     public var musicPlayerSheetPresented = false
     public var accountSwitcherPresented = false
@@ -364,7 +367,8 @@ public final class OSMAppState {
         musicPlayer.stop()
         sseTask?.cancel()
         sseTask = nil
-        activePlayback = nil
+        let closedVideo = videoPlayback
+        closeVideo()
         activeWebBridge = nil
         searchPresented = false
         musicPlayerSheetPresented = false
@@ -374,6 +378,8 @@ public final class OSMAppState {
 
         if let prevAPI = previousSession?.api {
             await prevAPI.setEndpointChangeHandler(nil)
+            // The token still has to be valid for the final position of a video that was playing.
+            await closedVideo?.session.reportsDelivered()
             await prevAPI.logout()
         }
         if let prevAccount = previousSession?.account {
@@ -395,11 +401,29 @@ public final class OSMAppState {
         if musicPlayer.isPlaying {
             musicPlayer.pause()
         }
-        activePlayback = OSMPlaybackLaunch(
-            item: item,
-            preferredSourceId: sourceId,
-            startFromBeginning: startFromBeginning
+        closeVideo()
+        let playback = OSMVideoPlayback(
+            launch: OSMPlaybackLaunch(item: item, preferredSourceId: sourceId, startFromBeginning: startFromBeginning),
+            appState: self
         )
+        videoPlayback = playback
+        activePlayback = playback
+    }
+
+    /// Ends the video together with its page and its Picture in Picture window. `only` limits that to one playback.
+    func closeVideo(_ only: OSMVideoPlayback? = nil) {
+        guard let playback = videoPlayback, only == nil || only === playback else { return }
+        videoPlayback = nil
+        activePlayback = nil
+        playback.close()
+    }
+
+    /// The player page cannot open over another sheet.
+    func dismissSheets() {
+        activeWebBridge = nil
+        musicPlayerSheetPresented = false
+        accountSwitcherPresented = false
+        addAccountSheetPresented = false
     }
 
     // MARK: - User State
@@ -619,7 +643,7 @@ public final class OSMAppState {
         musicPlayer.stop()
         sseTask?.cancel()
         sseTask = nil
-        activePlayback = nil
+        closeVideo()
         activeWebBridge = nil
         searchPresented = false
         musicPlayerSheetPresented = false
@@ -699,7 +723,7 @@ public final class OSMAppState {
                     await self.sessionStore.clearToken(for: accountId)
                     guard self.activeSession?.id == expectedSessionId else { break }
                     self.musicPlayer.stop()
-                    self.activePlayback = nil
+                    self.closeVideo()
                     self.activeWebBridge = nil
                     self.searchPresented = false
                     self.musicPlayerSheetPresented = false

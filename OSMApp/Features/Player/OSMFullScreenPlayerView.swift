@@ -1,3 +1,4 @@
+import AVKit
 import OSMCore
 import OSMDesignSystem
 import OSMPlayer
@@ -6,12 +7,10 @@ import UIKit
 
 struct OSMFullScreenPlayerView: View {
     @Environment(OSMAppState.self) private var appState
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 
-    let launch: OSMPlaybackLaunch
+    let playback: OSMVideoPlayback
 
-    @State private var session: OSMPlayerSession
     @State private var scrub: OSMPlayerScrub
     @State private var controlsVisible = true
     @State private var hideControlsTask: Task<Void, Never>?
@@ -25,7 +24,6 @@ struct OSMFullScreenPlayerView: View {
     @State private var isCompactWidth = true
     @State private var bottomInset: CGFloat = 0
     @State private var screenSize: CGSize = .zero
-    @State private var zoom = OSMVideoZoom()
 
     private struct SeekFeedback: Equatable {
         let forward: Bool
@@ -46,14 +44,14 @@ struct OSMFullScreenPlayerView: View {
         ("150%", 1.5)
     ]
 
-    init(launch: OSMPlaybackLaunch) {
-        self.launch = launch
-        let session = OSMPlayerSession()
-        _session = State(initialValue: session)
-        _scrub = State(initialValue: OSMPlayerScrub(session: session))
+    init(playback: OSMVideoPlayback) {
+        self.playback = playback
+        _scrub = State(initialValue: OSMPlayerScrub(session: playback.session))
     }
 
-    private var item: OSMMediaItem { session.item ?? launch.item }
+    private var session: OSMPlayerSession { playback.session }
+    private var zoom: OSMVideoZoom { playback.zoom }
+    private var item: OSMMediaItem { session.item ?? playback.launch.item }
     private var showsControls: Bool { controlsVisible && !isLocked }
     /// The progress bar also shows while dragging across the picture with the controls hidden.
     private var showsBottomBar: Bool { showsControls || scrub.isActive }
@@ -160,6 +158,7 @@ struct OSMFullScreenPlayerView: View {
 
             // Full-screen controls. Hidden instead of removed, so that an open menu survives the auto-hide.
             controlsOverlay
+            airPlayNotice
             centerStage
             skipOrUpNext
 
@@ -183,7 +182,10 @@ struct OSMFullScreenPlayerView: View {
             )
         } action: { screenSize = $0 }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { session.restoreAfterBackground() }
+            guard phase == .active else { return }
+            session.restoreAfterBackground()
+            // Opened by leaving the app; the page shows the picture again.
+            playback.pictureInPicture?.stop()
         }
         .sheet(isPresented: $showTrackSheet) {
             trackAndSubtitleSheet
@@ -197,7 +199,8 @@ struct OSMFullScreenPlayerView: View {
                 .presentationBackground(.ultraThinMaterial)
         }
         .task {
-            startPlayback()
+            playback.startIfNeeded()
+            scheduleAutoHide()
         }
         .onChange(of: session.status) { _, status in
             switch status {
@@ -218,7 +221,7 @@ struct OSMFullScreenPlayerView: View {
         }
         .onDisappear {
             hideControlsTask?.cancel()
-            session.stop()
+            playback.pageDidClose()
         }
     }
 
@@ -323,13 +326,18 @@ struct OSMFullScreenPlayerView: View {
                             Spacer(minLength: 8)
                             topActions
                         }
-                        titleText.padding(.horizontal, 2)
+                        HStack(spacing: 10) {
+                            titleText.padding(.horizontal, 2)
+                            Spacer(minLength: 8)
+                            outputButtons
+                        }
                     }
                 } else {
                     HStack(spacing: 12) {
                         closePlayerButton
                         titleText.layoutPriority(1)
                         Spacer(minLength: 12)
+                        outputButtons
                         topActions
                     }
                 }
@@ -377,12 +385,30 @@ struct OSMFullScreenPlayerView: View {
 
     private var closePlayerButton: some View {
         Button {
-            session.stop()
-            dismiss()
+            appState.closeVideo(playback)
         } label: {
             barIcon("chevron.down")
         }
         .accessibilityLabel("关闭播放器")
+    }
+
+    /// Where the picture goes. Next to the title in narrow windows, where the row above is full.
+    private var outputButtons: some View {
+        HStack(spacing: 10) {
+            OSMAirPlayButton(accent: appState.accentColor)
+                .frame(width: 40, height: 40)
+                .osmGlassPill()
+                .accessibilityLabel("投屏")
+            if let pictureInPicture = playback.pictureInPicture {
+                Button {
+                    pictureInPicture.start()
+                } label: {
+                    barIcon("pip.enter", color: .white.opacity(pictureInPicture.isPossible ? 1 : 0.35))
+                }
+                .disabled(!pictureInPicture.isPossible)
+                .accessibilityLabel("画中画")
+            }
+        }
     }
 
     private var topActions: some View {
@@ -513,6 +539,29 @@ struct OSMFullScreenPlayerView: View {
         .contentShape(Capsule())
     }
 
+    /// The sound is on the receiver but the picture is not.
+    @ViewBuilder
+    private var airPlayNotice: some View {
+        if session.airPlayPicture != .followsSound, showsControls {
+            VStack {
+                HStack(spacing: 12) {
+                    Text(session.airPlayPicture == .canMove ? "目前只投放了声音" : "这个视频只能投放声音，画面留在本机")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                    if session.airPlayPicture == .canMove {
+                        Button("在电视上显示画面") { session.aetherBackend?.showPictureOnAirPlayReceiver() }
+                            .font(.caption.weight(.bold))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .osmGlassPill(tint: appState.accentColor)
+                .padding(.top, isCompactWidth ? 122 : 64)
+                Spacer()
+            }
+        }
+    }
+
     // MARK: - Center
 
     /// The middle stays free for the picture except while loading, after a failure and at the end.
@@ -622,7 +671,7 @@ struct OSMFullScreenPlayerView: View {
                 message: item.type == "Episode" ? "已经是最后一集" : item.name
             ) {
                 Button("重播") { session.replay() }.buttonStyle(.bordered)
-                Button("关闭") { dismiss() }.buttonStyle(.borderedProminent)
+                Button("关闭") { appState.closeVideo(playback) }.buttonStyle(.borderedProminent)
             }
         }
     }
@@ -891,22 +940,6 @@ struct OSMFullScreenPlayerView: View {
         return "\(base) · 准备中…"
     }
 
-    private func startPlayback() {
-        guard let api = appState.api else { return }
-        let sessionID = appState.sessionID
-        session.onStopReported = { [appState] in
-            if appState.sessionID == sessionID { appState.userStateDidChange() }
-        }
-        session.start(
-            item: launch.item,
-            api: api,
-            prefs: appState.preferencesStore,
-            preferenceScope: appState.preferenceScope,
-            preferredSourceId: launch.preferredSourceId,
-            startFromBeginning: launch.startFromBeginning
-        )
-    }
-
     private func revealControls() {
         withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = true }
         scheduleAutoHide()
@@ -952,5 +985,21 @@ private struct OSMPlayerZoomResetButton: View {
             .contentShape(Capsule())
         }
         .accessibilityLabel("恢复原始大小")
+    }
+}
+
+/// The system's AirPlay button, which opens the list of receivers.
+private struct OSMAirPlayButton: UIViewRepresentable {
+    let accent: Color
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.prioritizesVideoDevices = true
+        view.tintColor = .white
+        return view
+    }
+
+    func updateUIView(_ view: AVRoutePickerView, context: Context) {
+        view.activeTintColor = UIColor(accent)
     }
 }

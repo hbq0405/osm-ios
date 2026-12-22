@@ -59,6 +59,16 @@ public struct OSMRenderedSubtitleCue: Identifiable, Sendable {
     }
 }
 
+/// Where the picture is while an AirPlay receiver plays the sound.
+public enum OSMAirPlayPicture: Equatable, Sendable {
+    /// Not on AirPlay, or the receiver gets the picture as well.
+    case followsSound
+    /// Only this device can show it.
+    case staysHere
+    /// Would move to the receiver if the user confirms that it has a screen.
+    case canMove
+}
+
 public struct OSMPlayerDiagnostics: Equatable, Sendable {
     public enum DecodeMode: Equatable, Sendable {
         case unknown
@@ -115,7 +125,11 @@ public protocol OSMPlayerBackendProtocol: AnyObject {
     var onTracksChange: (([OSMPlayerTrack], Int?, [OSMPlayerTrack], Int?) -> Void)? { get set }
     var onSubtitleCuesChange: (([OSMRenderedSubtitleCue]) -> Void)? { get set }
     var onVideoSizeChange: ((CGSize) -> Void)? { get set }
+    var onAirPlayPictureChange: ((OSMAirPlayPicture) -> Void)? { get set }
 
+    /// Whether a load should replace the running item instead of following a `stop()`: with a gap in between, Picture in
+    /// Picture closes and iOS refuses to start the next item in the background.
+    var replacesItemInPlace: Bool { get }
     func load(_ request: OSMPlaybackLoadRequest) async throws
     func play()
     func pause()
@@ -129,6 +143,8 @@ public protocol OSMPlayerBackendProtocol: AnyObject {
     var needsRestore: Bool { get }
     /// Rebuilds a released video, paused at the same position. Status, clock and tracks stay silent until it is back.
     func restoreAfterBackground() async throws
+    /// Lets a restore finish without a picture while the app is still in the background, for its sound.
+    var restoresInBackground: Bool { get set }
     /// Fetches the opening bytes of a stream that will be loaded later with the same URL and headers.
     func prewarm(url: URL, httpHeaders: [String: String]) async
 }
