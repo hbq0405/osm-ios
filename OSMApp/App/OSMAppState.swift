@@ -561,6 +561,16 @@ public final class OSMAppState {
         )
     }
 
+    func personImageURL(for person: OSMPersonCredit, maxWidth: Int) -> URL? {
+        guard !resolvedBaseURL.isEmpty else { return nil }
+        return OSMPlaybackAddressResolver.personImageURL(
+            serverBaseURL: resolvedBaseURL,
+            token: accessToken,
+            person: person,
+            maxWidth: maxWidth
+        )
+    }
+
     public func userAvatarURL() -> URL? {
         guard let user = currentUser, !resolvedBaseURL.isEmpty else { return nil }
         return OSMPlaybackAddressResolver.userAvatarURL(

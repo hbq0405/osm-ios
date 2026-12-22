@@ -104,27 +104,14 @@ struct MediaDetailView: View {
                                 .padding(.horizontal, 18)
                             ScrollView(.horizontal, showsIndicators: false) {
                                 LazyHStack(spacing: 12) {
-                                    ForEach(people.prefix(16)) { person in
-                                        VStack(spacing: 6) {
-                                            Circle()
-                                                .fill(OSMTheme.surfaceRaised)
-                                                .frame(width: 66, height: 66)
-                                                .overlay {
-                                                    Image(systemName: "person.fill")
-                                                        .foregroundStyle(OSMTheme.textSecondary)
-                                                }
-                                            Text(person.name)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(OSMTheme.textPrimary)
-                                                .lineLimit(1)
-                                            if let role = person.role ?? person.type {
-                                                Text(role)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(OSMTheme.textSecondary)
-                                                    .lineLimit(1)
-                                            }
+                                    // One person can be listed twice, e.g. as actor and director.
+                                    ForEach(people.prefix(16), id: \.self) { person in
+                                        if person.rawId?.isEmpty == false {
+                                            NavigationLink(value: person) { personCard(person) }
+                                                .buttonStyle(.plain)
+                                        } else {
+                                            personCard(person)
                                         }
-                                        .frame(width: 78)
                                     }
                                 }
                                 .padding(.horizontal, 18)
@@ -170,6 +157,9 @@ struct MediaDetailView: View {
         .navigationDestination(for: OSMMediaItem.self) { next in
             MediaDetailView(itemId: next.id, initialItem: next)
         }
+        .navigationDestination(for: OSMPersonCredit.self) { person in
+            PersonDetailView(credit: person)
+        }
         .task(id: itemId) {
             // Runs again when coming back from a pushed page: keep the loaded data and selected season.
             if !hasLoaded { await loadDetail() }
@@ -185,6 +175,22 @@ struct MediaDetailView: View {
             episodes = episodes.map { $0.applying(change) }
             similar = similar.map { $0.applying(change) }
         }
+    }
+
+    private func personCard(_ person: OSMPersonCredit) -> some View {
+        VStack(spacing: 6) {
+            PersonAvatar(url: appState.personImageURL(for: person, maxWidth: 200), size: 66)
+            Text(person.name)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(OSMTheme.textPrimary)
+                .lineLimit(1)
+            // Always there: the first card decides how tall the row is.
+            Text(person.role.flatMap { $0.isEmpty ? nil : $0 } ?? person.type ?? " ")
+                .font(.caption2)
+                .foregroundStyle(OSMTheme.textSecondary)
+                .lineLimit(1)
+        }
+        .frame(width: 78)
     }
 
     private func heroHeader(_ media: OSMMediaItem) -> some View {

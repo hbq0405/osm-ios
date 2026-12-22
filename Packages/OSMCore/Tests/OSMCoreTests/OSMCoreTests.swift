@@ -685,6 +685,39 @@ struct OSMCoreTests {
         #expect(await store.skipMode(scope: scopeB) == .disabled)
     }
 
+    @Test("Remembers library filters per account and library, next to sort orders saved by earlier versions")
+    func libraryFilterMemory() async throws {
+        let suiteName = "osm.tests.prefs.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let alice = OSMPreferenceScope(serverId: "srv-1", serverEntry: "https://a.example", userId: "alice")
+        let bob = OSMPreferenceScope(serverId: "srv-1", serverEntry: "https://a.example", userId: "bob")
+
+        // Exactly what the previous version stored.
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.set(Data(#"{"library-1":{"sortBy":"DoubanRating","sortOrder":"Ascending"}}"#.utf8),
+                     forKey: "osm.ios.pref.librarySort.v1.srv-1::alice")
+
+        let store = OSMPlaybackPreferencesStore(suiteName: suiteName)
+        #expect(await store.sortPreference(for: "library-1", scope: alice) == .init(sortBy: "DoubanRating", sortOrder: "Ascending"))
+        #expect(await store.libraryFilter(for: "library-1", scope: alice).activeCount == 0)
+
+        var filter = OSMLibraryFilter()
+        filter.status = "IsUnplayed"
+        filter.genres = ["剧情", "喜剧"]
+        filter.years = ["2020"]
+        #expect(filter.activeCount == 4)
+        await store.setLibraryFilter(filter, for: "library-1", scope: alice)
+
+        let relaunched = OSMPlaybackPreferencesStore(suiteName: suiteName)
+        #expect(await relaunched.libraryFilter(for: "library-1", scope: alice) == filter)
+        #expect(await relaunched.libraryFilter(for: "library-2", scope: alice) == OSMLibraryFilter())
+        #expect(await relaunched.libraryFilter(for: "library-1", scope: bob) == OSMLibraryFilter())
+        #expect(await relaunched.sortPreference(for: "library-1", scope: alice).sortBy == "DoubanRating")
+
+        await relaunched.setLibraryFilter(OSMLibraryFilter(), for: "library-1", scope: alice)
+        #expect(await relaunched.libraryFilter(for: "library-1", scope: alice) == OSMLibraryFilter())
+    }
+
     @Test("Remembers speed, subtitle size and subtitle choice per server and user")
     func scopedPlayerPreferences() async {
         let suiteName = "osm.tests.prefs.\(UUID().uuidString)"
@@ -1056,6 +1089,82 @@ struct OSMAPIClientBrowsingTests {
 
         MockAPIURLProtocol.respond(503, #"{"detail":"x"}"#)
         await #expect(throws: OSMAPIError.self) { _ = try await client.fetchPlaybackTarget(seriesId: "item-1") }
+    }
+
+    @Test("Library filters are combined into one request and leave out what is not set")
+    func libraryFilters() async throws {
+        let client = makeClient()
+        func query() throws -> [String: String] {
+            let url = try #require(MockAPIURLProtocol.lastRequest?.url)
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            return Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { "\($0)|\($1)" })
+        }
+        MockAPIURLProtocol.respond(200, #"{"Items":[],"TotalRecordCount":0}"#)
+        var filter = OSMLibraryFilter()
+        filter.status = "IsUnplayed"
+        filter.genres = ["剧情", "Sci-Fi & Fantasy"]
+        filter.tags = ["C+"]
+        filter.years = ["2021", "2020"]
+        _ = try await client.fetchLibraryItems(parentId: "library-1", sortBy: "Runtime", sortOrder: "Ascending", filter: filter)
+        let sent = try query()
+        #expect(sent["Filters"] == "IsUnplayed")
+        #expect(sent["Genres"] == "Sci-Fi & Fantasy,剧情")
+        #expect(sent["Tags"] == "C+")
+        #expect(sent["Years"] == "2020,2021")
+        #expect(sent["SortBy"] == "Runtime")
+        // The server reads a bare "+" as a space.
+        #expect(MockAPIURLProtocol.lastRequest?.url?.absoluteString.contains("Tags=C%2B") == true)
+
+        _ = try await client.fetchLibraryItems(parentId: "library-1")
+        #expect(try Set(["Filters", "Genres", "Tags", "Years"]).isDisjoint(with: query().keys))
+    }
+
+    @Test("Filter choices come from the server; values that cannot be filtered by are left out")
+    func libraryFacets() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"Genres":["剧情","喜剧"],"Tags":["4K, HDR","漫改"]}"#)
+        let facets = try await client.fetchLibraryFacets(parentId: "library-1")
+        #expect(facets.genres == ["剧情", "喜剧"])
+        #expect(facets.tags == ["漫改"])
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Items/Filters")
+
+        MockAPIURLProtocol.respond(200, #"{"Genres":[],"Tags":null,"Years":["1999","2021","2008"]}"#)
+        #expect(try await client.fetchLibraryYears(parentId: "library-1") == ["2021", "2008", "1999"])
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/Items/Filters")
+        #expect(MockAPIURLProtocol.lastRequest?.url?.query == "ParentId=library-1")
+    }
+
+    @Test("Person page decodes the biography and pages through the works")
+    func personPage() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"Name":"演员甲","OriginalTitle":"","Overview":"简介","ServerId":"s","Id":"person-7","Type":"Person","PersonType":"Actor","ProviderIds":{"Tmdb":"1"},"UserData":{"Played":false},"ImageTags":{"Primary":"2-7-a"},"PrimaryImageTag":"2-7-a"}"#)
+        let person = try await client.fetchPerson(personId: "person-7")
+        #expect(person.name == "演员甲" && person.overview == "简介" && !person.isPlayable)
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Persons/person-7")
+
+        MockAPIURLProtocol.respond(200, #"{"Items":[{"Id":"item-1","Name":"片","Type":"Movie"}],"TotalRecordCount":50,"StartIndex":42}"#)
+        let page = try await client.fetchPersonItems(personId: "person-7", includeItemTypes: "Movie,Series", startIndex: 42, limit: 42)
+        #expect(page.items.map(\.id) == ["item-1"] && page.totalRecordCount == 50)
+        let url = try #require(MockAPIURLProtocol.lastRequest?.url)
+        #expect(url.path == "/api/tv/Persons/person-7/Items")
+        #expect(url.query == "IncludeItemTypes=Movie,Series&StartIndex=42&Limit=42")
+
+        MockAPIURLProtocol.respond(404, #"{"detail":"人物不存在"}"#)
+        await #expect(throws: OSMAPIError.httpError(statusCode: 404, message: "人物不存在")) {
+            _ = try await client.fetchPerson(personId: "person-8")
+        }
+    }
+
+    @Test("Portraits need both a person id and an image tag")
+    func personPortrait() throws {
+        func url(_ json: String) throws -> URL? {
+            let person = try JSONDecoder().decode(OSMPersonCredit.self, from: Data(json.utf8))
+            return OSMPlaybackAddressResolver.personImageURL(serverBaseURL: "http://nas:8096", token: "tok", person: person, maxWidth: 200)
+        }
+        let portrait = try #require(try url(#"{"Name":"甲","Id":"person-7","PrimaryImageTag":"2-7-a"}"#))
+        #expect(portrait.absoluteString == "http://nas:8096/api/tv/Items/person-7/Images/Primary?tag=2-7-a&maxWidth=200&quality=90&X-Emby-Token=tok")
+        #expect(try url(#"{"Name":"甲","Id":"person-7","PrimaryImageTag":null}"#) == nil)
+        #expect(try url(#"{"Name":"甲","PrimaryImageTag":"2-7-a"}"#) == nil)
     }
 
     @Test("NextEpisode decodes the following episode and an empty result after the last one")

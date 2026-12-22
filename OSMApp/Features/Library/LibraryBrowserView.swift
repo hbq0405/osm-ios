@@ -247,22 +247,39 @@ struct LibraryItemsView: View {
     @State private var totalCount = 0
     @State private var sortBy = "DateCreated"
     @State private var sortOrder = "Descending"
-    @State private var watchedFilter = ""
+    @State private var filter = OSMLibraryFilter()
+    @State private var filterOptions = LibraryFilterOptions()
+    @State private var filterSheetPresented = false
     @State private var isLoading = false
+    @State private var hasLoaded = false
+    @State private var errorMessage: String?
     @State private var hasMore = true
     @State private var loadTask: Task<Void, Never>?
     @State private var activeRequestID: UInt64 = 0
 
     private let columns = [GridItem(.adaptive(minimum: 112, maximum: 170), spacing: 13)]
 
-    private let sortOptions: [(id: String, label: String)] = [
-        ("DateCreated", "最新入库"),
-        ("SortName", "名称"),
-        ("PremiereDate", "上映日期"),
-        ("DoubanRating", "豆瓣评分"),
-        ("TmdbRating", "TMDb 评分"),
-        ("Random", "随机")
-    ]
+    private var collectionType: String { library.collectionType?.lowercased() ?? "" }
+
+    /// The server lists collections as they are: it ignores genres, tags and years there.
+    private var supportsFacets: Bool { collectionType != "boxsets" }
+
+    private var sortOptions: [(id: String, label: String)] {
+        var options = [
+            ("DateCreated", "最新入库"),
+            ("SortName", "名称"),
+            ("PremiereDate", "上映日期"),
+            ("DoubanRating", "豆瓣评分"),
+            ("TmdbRating", "TMDb 评分")
+        ]
+        // The server keeps both for single videos only: a series has no running time, and playing an
+        // episode does not mark its series. Ranking lists are sorted before the play dates are filled in.
+        if collectionType != "tvshows", collectionType != "boxsets" {
+            if library.sourceType?.lowercased() != "list" { options.append(("DatePlayed", "最近播放")) }
+            options.append(("Runtime", "时长"))
+        }
+        return options + [("Random", "随机")]
+    }
 
     var body: some View {
         ScrollView {
@@ -301,25 +318,42 @@ struct LibraryItemsView: View {
                                 .osmGlassPill()
                         }
 
-                        ForEach([("", "全部"), ("IsUnplayed", "未观看"), ("IsPlayed", "已观看"), ("IsFavorite", "收藏")], id: \.0) { code, label in
-                            let active = watchedFilter == code
+                        if supportsFacets {
                             Button {
-                                guard watchedFilter != code else { return }
-                                watchedFilter = code
-                                triggerReload(reset: true)
+                                filterSheetPresented = true
                             } label: {
-                                Text(label)
+                                Label(
+                                    filter.activeCount > 0 ? "筛选 · \(filter.activeCount)" : "筛选",
+                                    systemImage: "line.3.horizontal.decrease"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .osmGlassPill(tint: filter.activeCount > 0 ? appState.accentColor : nil)
+                            }
+                        }
+
+                        if filter.activeCount > 0 {
+                            Button {
+                                apply(OSMLibraryFilter())
+                            } label: {
+                                Label("清除", systemImage: "xmark")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(active ? .black : OSMTheme.textPrimary)
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 8)
-                                    .background {
-                                        if active {
-                                            Capsule().fill(appState.accentColor)
-                                        } else {
-                                            Capsule().fill(.ultraThinMaterial)
-                                        }
-                                    }
+                                    .osmGlassPill()
+                            }
+                            .accessibilityLabel("清除筛选")
+                        }
+
+                        ForEach([("", "全部"), ("IsUnplayed", "未观看"), ("IsPlayed", "已观看"), ("IsFavorite", "收藏")], id: \.0) { code, label in
+                            Button {
+                                var changed = filter
+                                changed.status = code
+                                apply(changed)
+                            } label: {
+                                Text(label)
+                                    .libraryFilterChip(isOn: filter.status == code, accent: appState.accentColor)
                             }
                             .buttonStyle(.plain)
                         }
@@ -366,6 +400,8 @@ struct LibraryItemsView: View {
                     ProgressView().tint(appState.accentColor)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 20)
+                } else if items.isEmpty {
+                    emptyState
                 }
             }
             .padding(.top, 8)
@@ -376,8 +412,25 @@ struct LibraryItemsView: View {
         .navigationDestination(for: OSMMediaItem.self) { item in
             MediaDetailView(itemId: item.id, initialItem: item)
         }
+        // Gives way to the player, which comes back by itself from Picture in Picture and cannot open over a sheet.
+        .onChange(of: appState.activePlayback == nil) { _, isClosed in
+            if !isClosed { filterSheetPresented = false }
+        }
+        .sheet(isPresented: Binding(
+            get: { filterSheetPresented && appState.activePlayback == nil },
+            set: { filterSheetPresented = $0 }
+        )) {
+            LibraryFilterSheet(
+                library: library,
+                filter: Binding(get: { filter }, set: { apply($0) }),
+                options: $filterOptions
+            )
+            .environment(appState)
+            .presentationDetents([.medium, .large])
+        }
         .refreshable {
-            await reload(reset: true)
+            triggerReload(reset: true)
+            await loadTask?.value
         }
         .task {
             // Runs again when coming back from a detail page or another tab: keep the loaded items.
@@ -385,6 +438,7 @@ struct LibraryItemsView: View {
             let saved = await appState.preferencesStore.sortPreference(for: library.id, scope: appState.preferenceScope)
             sortBy = saved.sortBy
             sortOrder = saved.sortOrder
+            filter = await appState.preferencesStore.libraryFilter(for: library.id, scope: appState.preferenceScope)
             triggerReload(reset: true)
         }
         .onChange(of: appState.userStateRevision) { _, _ in
@@ -393,6 +447,42 @@ struct LibraryItemsView: View {
         .onUserDataChange { change in
             items = items.map { $0.applying(change) }
         }
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        if let errorMessage {
+            ContentUnavailableView {
+                Label("加载失败", systemImage: "wifi.exclamationmark")
+            } description: {
+                Text(errorMessage)
+            } actions: {
+                Button("重试") { triggerReload(reset: true) }
+                    .buttonStyle(.bordered)
+            }
+            .padding(.top, 48)
+        } else if hasLoaded, filter.activeCount > 0 {
+            ContentUnavailableView {
+                Label("没有符合筛选的内容", systemImage: "line.3.horizontal.decrease.circle")
+            } description: {
+                Text("当前有 \(filter.activeCount) 个筛选生效，媒体库里没有同时符合的内容。")
+            } actions: {
+                Button("清除筛选") { apply(OSMLibraryFilter()) }
+                    .buttonStyle(.bordered)
+            }
+            .padding(.top, 48)
+        } else if hasLoaded {
+            ContentUnavailableView("媒体库暂无内容", systemImage: "film.stack")
+                .padding(.top, 48)
+        }
+    }
+
+    private func apply(_ changed: OSMLibraryFilter) {
+        guard changed != filter else { return }
+        filter = changed
+        let scope = appState.preferenceScope
+        Task { await appState.preferencesStore.setLibraryFilter(changed, for: library.id, scope: scope) }
+        triggerReload(reset: true)
     }
 
     private func saveSortAndReload() async {
@@ -421,17 +511,17 @@ struct LibraryItemsView: View {
     /// Updates the already loaded range in place, without touching the scroll position.
     private func refreshLoadedItems() async {
         guard let api = appState.api, !items.isEmpty, sortBy != "Random" else { return }
-        let request = (sortBy, sortOrder, watchedFilter)
+        let request = (sortBy, sortOrder, filter)
         let sessionID = appState.sessionID
         guard let page = try? await api.fetchLibraryItems(
             parentId: library.id,
             sortBy: request.0,
             sortOrder: request.1,
-            filters: request.2.isEmpty ? nil : request.2,
+            filter: request.2,
             startIndex: 0,
             limit: items.count
         ) else { return }
-        guard !items.isEmpty, request == (sortBy, sortOrder, watchedFilter), appState.sessionID == sessionID else { return }
+        guard !items.isEmpty, request == (sortBy, sortOrder, filter), appState.sessionID == sessionID else { return }
         items = items.refreshed(with: page.items, reachedEnd: page.items.count >= page.totalRecordCount)
         totalCount = page.totalRecordCount
         hasMore = items.count < page.totalRecordCount
@@ -445,7 +535,7 @@ struct LibraryItemsView: View {
         let reqID = activeRequestID
         let reqSortBy = sortBy
         let reqSortOrder = sortOrder
-        let reqFilter = watchedFilter
+        let reqFilter = filter
         let sessionID = appState.sessionID
 
         if reset {
@@ -454,6 +544,8 @@ struct LibraryItemsView: View {
             hasMore = true
         }
 
+        hasLoaded = false
+        errorMessage = nil
         isLoading = true
         defer {
             if activeRequestID == reqID {
@@ -462,14 +554,15 @@ struct LibraryItemsView: View {
         }
 
         let start = reset ? 0 : items.count
-        if let page = try? await api.fetchLibraryItems(
-            parentId: library.id,
-            sortBy: reqSortBy,
-            sortOrder: reqSortOrder,
-            filters: reqFilter.isEmpty ? nil : reqFilter,
-            startIndex: start,
-            limit: 42
-        ) {
+        do {
+            let page = try await api.fetchLibraryItems(
+                parentId: library.id,
+                sortBy: reqSortBy,
+                sortOrder: reqSortOrder,
+                filter: reqFilter,
+                startIndex: start,
+                limit: 42
+            )
             guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
             if reset {
                 items = page.items
@@ -479,7 +572,11 @@ struct LibraryItemsView: View {
             }
             totalCount = page.totalRecordCount
             hasMore = items.count < page.totalRecordCount && !page.items.isEmpty
+            hasLoaded = true
             OSMImagePipeline.prefetch(page.items.map { appState.imageURL(for: $0, type: "Primary", maxWidth: 360) })
+        } catch {
+            guard activeRequestID == reqID, !Task.isCancelled else { return }
+            errorMessage = error.localizedDescription
         }
     }
 }

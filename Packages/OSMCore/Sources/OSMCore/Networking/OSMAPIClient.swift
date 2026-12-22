@@ -328,6 +328,7 @@ public actor OSMAPIClient {
         sortBy: String = "DateCreated",
         sortOrder: String = "Descending",
         filters: String? = nil,
+        filter: OSMLibraryFilter = OSMLibraryFilter(),
         searchTerm: String? = nil,
         startIndex: Int = 0,
         limit: Int = 40,
@@ -349,11 +350,36 @@ public actor OSMAPIClient {
         }
         if let filters, !filters.isEmpty {
             query.append(URLQueryItem(name: "Filters", value: filters))
+        } else if !filter.status.isEmpty {
+            query.append(URLQueryItem(name: "Filters", value: filter.status))
+        }
+        for (name, values) in [("Genres", filter.genres), ("Tags", filter.tags), ("Years", filter.years)] where !values.isEmpty {
+            query.append(URLQueryItem(name: name, value: values.sorted().joined(separator: ",")))
         }
         if let searchTerm, !searchTerm.isEmpty {
             query.append(URLQueryItem(name: "SearchTerm", value: searchTerm))
         }
         return try await request(method: "GET", path: "\(encodedUserPath)/Items", query: query)
+    }
+
+    /// Genres and tags of a library.
+    public func fetchLibraryFacets(parentId: String) async throws -> OSMLibraryFacets {
+        try await request(
+            method: "GET",
+            path: "/api/tv/Items/Filters",
+            query: [URLQueryItem(name: "ParentId", value: parentId)]
+        )
+    }
+
+    /// Years of a library, newest first. Only the route without `/api/tv` lists them, and it is the slower
+    /// one: it reads the metadata of every item.
+    public func fetchLibraryYears(parentId: String) async throws -> [String] {
+        let facets: OSMLibraryFacets = try await request(
+            method: "GET",
+            path: "/Items/Filters",
+            query: [URLQueryItem(name: "ParentId", value: parentId)]
+        )
+        return facets.years
     }
 
     public func fetchLibraryFolders(
@@ -562,6 +588,31 @@ public actor OSMAPIClient {
         return try await request(
             method: "GET",
             path: "\(encodedUserPath)/Items/\(encoded)"
+        )
+    }
+
+    /// The person as an item: name, portrait and biography (`overview`).
+    public func fetchPerson(personId: String) async throws -> OSMMediaItem {
+        let encoded = personId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? personId
+        return try await request(method: "GET", path: "/api/tv/Persons/\(encoded)")
+    }
+
+    /// Works of a person in the visible libraries, in the order they were added; the server offers no other.
+    public func fetchPersonItems(
+        personId: String,
+        includeItemTypes: String,
+        startIndex: Int = 0,
+        limit: Int
+    ) async throws -> OSMItemsPage<OSMMediaItem> {
+        let encoded = personId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? personId
+        return try await request(
+            method: "GET",
+            path: "/api/tv/Persons/\(encoded)/Items",
+            query: [
+                URLQueryItem(name: "IncludeItemTypes", value: includeItemTypes),
+                URLQueryItem(name: "StartIndex", value: String(startIndex)),
+                URLQueryItem(name: "Limit", value: String(limit))
+            ]
         )
     }
 
@@ -803,6 +854,8 @@ public actor OSMAPIClient {
         if !query.isEmpty {
             let existing = components.queryItems ?? []
             components.queryItems = existing + query
+            // `URLComponents` leaves "+" as it is, which the server reads as a space.
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         }
         guard let url = components.url else {
             throw OSMAPIError.invalidURL(base + path)
@@ -866,8 +919,8 @@ public actor OSMAPIClient {
         } catch let routeError as OSMServerRouteError {
             throw routeError
         } catch {
-            // If dynamic Cloudflare port changed, invalidate and retry once.
-            if !isRetryAfterRouteRefresh && base != serverEntry {
+            // If dynamic Cloudflare port changed, invalidate and retry once. A cancelled request says nothing about the route.
+            if !isRetryAfterRouteRefresh && base != serverEntry && !Task.isCancelled {
                 await routeResolver.invalidate(entry: serverEntry, failedTarget: base, force: true)
                 return try await sendRaw(
                     method: method,
