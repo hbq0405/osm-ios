@@ -339,12 +339,14 @@ struct OSMFullScreenPlayerView: View {
                         HStack(spacing: 10) {
                             closePlayerButton
                             Spacer(minLength: 8)
+                            outputButtons
                             topActions
                         }
                         HStack(spacing: 10) {
                             titleText.padding(.horizontal, 2)
                             Spacer(minLength: 8)
-                            outputButtons
+                            // No room for it in the row above. It is taller than the title, which must not move for it.
+                            if zoom.isZoomed { OSMPlayerZoomResetButton(zoom: zoom).frame(height: 22, alignment: .top) }
                         }
                     }
                 } else {
@@ -407,7 +409,7 @@ struct OSMFullScreenPlayerView: View {
         .accessibilityLabel("关闭播放器")
     }
 
-    /// Where the picture goes. Next to the title in narrow windows, where the row above is full.
+    /// Where the picture goes.
     private var outputButtons: some View {
         HStack(spacing: 10) {
             OSMAirPlayButton(accent: appState.accentColor)
@@ -428,7 +430,7 @@ struct OSMFullScreenPlayerView: View {
 
     private var topActions: some View {
         HStack(spacing: 10) {
-            if zoom.isZoomed { OSMPlayerZoomResetButton(zoom: zoom) }
+            if zoom.isZoomed, !isCompactWidth { OSMPlayerZoomResetButton(zoom: zoom) }
             danmakuToggleButton
             Button {
                 isLocked = true
