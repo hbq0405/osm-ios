@@ -30,6 +30,7 @@ struct OSMDanmakuSettingsSheet: View {
                         Text("3/4 屏").tag(0.75)
                         Text("全屏").tag(1.0)
                     }
+                    Toggle("跟随主题色", isOn: settings.usesThemeColor)
                 }
                 Section {
                     Button("恢复默认样式") { danmaku.update(OSMDanmakuSettings()) }

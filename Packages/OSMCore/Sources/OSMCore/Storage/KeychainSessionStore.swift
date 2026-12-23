@@ -182,6 +182,30 @@ public actor OSMSessionStore {
         }
     }
 
+    /// Gives a server another address or name, taking its accounts and their credentials along.
+    public func updateServer(_ old: OSMSavedServer, to new: OSMSavedServer) throws {
+        let servers = savedServers().map { $0.id == old.id ? new : $0 }
+        let accounts = savedAccounts()
+        let moving = accounts.filter { $0.serverEntry.lowercased() == old.id }
+        // Everything is in its new place before anything is removed from the old one.
+        for account in moving {
+            let moved = account.moved(to: new)
+            if let token = token(for: account) { try secrets.save(secret: token, forKey: moved.id) }
+            if let password = rememberedPassword(for: account) {
+                try secrets.save(secret: password, forKey: passwordKey(for: moved.id))
+            }
+        }
+        let updated = accounts.map { moving.contains($0) ? $0.moved(to: new) : $0 }
+        defaults.set(try JSONEncoder().encode(updated), forKey: defaultsKeyAccounts)
+        defaults.set(try JSONEncoder().encode(servers), forKey: defaultsKeyServers)
+        if OSMURLNormalizer.normalizeBaseURL(lastServerEntry()).lowercased() == old.id { setLastServerEntry(new.serverEntry) }
+        for account in moving where new.id != old.id {
+            if defaults.string(forKey: defaultsKeyActive) == account.id { setActive(accountId: account.moved(to: new).id) }
+            secrets.delete(forKey: account.id)
+            secrets.delete(forKey: passwordKey(for: account.id))
+        }
+    }
+
     public func removeServer(serverEntry: String) {
         let normalized = OSMURLNormalizer.normalizeBaseURL(serverEntry).lowercased()
         let remainingServers = savedServers().filter { $0.id != normalized }

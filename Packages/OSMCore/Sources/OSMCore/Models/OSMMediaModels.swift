@@ -144,6 +144,19 @@ public struct OSMChapterMarker: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+/// Chapters as the server knows them by now: it may still find commercials while a video plays.
+public struct OSMLiveChapters: Sendable, Decodable, Equatable {
+    public let revision: Int64
+    public let isChanged: Bool
+    public let chapters: [OSMChapterMarker]?
+
+    enum CodingKeys: String, CodingKey {
+        case revision = "Revision"
+        case isChanged = "Changed"
+        case chapters = "Chapters"
+    }
+}
+
 public struct OSMSubtitleTranslationPlan: Sendable, Codable, Equatable, Hashable {
     public let key: String
     public let sourceIndex: Int?
@@ -418,6 +431,15 @@ public struct OSMMediaSource: Sendable, Codable, Equatable, Hashable, Identifiab
         mediaStreams.filter { $0.type?.lowercased() == "subtitle" }
     }
 
+    /// Whether this is a song in a format `AVPlayer` cannot play (DSD/APE/WMA/DTS/OGG).
+    public var needsAudioConversion: Bool {
+        let codec = (audioStreams.first?.codec ?? "").lowercased()
+        let container = (container ?? "").lowercased()
+        if codec.hasPrefix("dsd_") || ["dff", "dsdiff", "dsf"].contains(container) { return true }
+        let unsupported = ["dts", "ape", "wmav1", "wmav2", "wmapro", "wmalossless", "vorbis", "opus", "wavpack", "wv"]
+        return unsupported.contains(codec) || ["ape", "wma", "ogg", "opus", "wv"].contains(container)
+    }
+
     public var isISO: Bool {
         if container?.lowercased() == "iso" { return true }
         return (path ?? "").lowercased().contains(".iso")
@@ -468,6 +490,10 @@ public struct OSMMediaItem: Sendable, Codable, Equatable, Hashable, Identifiable
     public let backdropImageTags: [String]?
     public let parentBackdropItemId: String?
     public let parentBackdropImageTags: [String]?
+    /// The series of an episode, when it has a title logo.
+    public let parentLogoItemId: String?
+    public let parentLogoImageTag: String?
+    /// The server's setting; only item details carry it.
     public let useLogoAsTitle: Bool?
     public let people: [OSMPersonCredit]?
     public let chapters: [OSMChapterMarker]?
@@ -479,6 +505,8 @@ public struct OSMMediaItem: Sendable, Codable, Equatable, Hashable, Identifiable
     public let artworkHash: String?
     public let musicVideo: Bool?
     public let providerIds: [String: String]?
+    /// Of a title that is listed although it is not in the library, e.g. "待订阅".
+    public let subscriptionStatus: String?
 
     enum CodingKeys: String, CodingKey {
         case id = "Id"
@@ -501,8 +529,9 @@ public struct OSMMediaItem: Sendable, Codable, Equatable, Hashable, Identifiable
         case runTimeTicks = "RunTimeTicks"
         case communityRating = "CommunityRating"
         case doubanRating = "DoubanRating"
-        case tmdbRating = "TmdbRating"
-        case imdbRating = "ImdbRating"
+        case tmdbRating = "TMDbRating"
+        // Not `ImdbRating`: for Emby clients the server puts the score of any source there.
+        case imdbRating = "IMDbRating"
         case criticRating = "CriticRating"
         case officialRating = "OfficialRating"
         case customRating = "CustomRating"
@@ -524,6 +553,8 @@ public struct OSMMediaItem: Sendable, Codable, Equatable, Hashable, Identifiable
         case backdropImageTags = "BackdropImageTags"
         case parentBackdropItemId = "ParentBackdropItemId"
         case parentBackdropImageTags = "ParentBackdropImageTags"
+        case parentLogoItemId = "ParentLogoItemId"
+        case parentLogoImageTag = "ParentLogoImageTag"
         case useLogoAsTitle = "UseLogoAsTitle"
         case people = "People"
         case chapters = "Chapters"
@@ -535,12 +566,17 @@ public struct OSMMediaItem: Sendable, Codable, Equatable, Hashable, Identifiable
         case artworkHash = "ArtworkHash"
         case musicVideo = "MusicVideo"
         case providerIds = "ProviderIds"
+        case subscriptionStatus = "SubscriptionStatus"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "未命名"
+        subscriptionStatus = try c.decodeIfPresent(String.self, forKey: .subscriptionStatus).flatMap { $0.isEmpty ? nil : $0 }
+        let fullName = try c.decodeIfPresent(String.self, forKey: .name) ?? "未命名"
+        // The server adds the status to the name for clients that do not show it.
+        let suffix = subscriptionStatus.map { " · \($0)" } ?? ""
+        name = !suffix.isEmpty && fullName.hasSuffix(suffix) ? String(fullName.dropLast(suffix.count)) : fullName
         sortName = try c.decodeIfPresent(String.self, forKey: .sortName)
         originalTitle = try c.decodeIfPresent(String.self, forKey: .originalTitle)
         type = try c.decodeIfPresent(String.self, forKey: .type) ?? "Video"
@@ -582,6 +618,8 @@ public struct OSMMediaItem: Sendable, Codable, Equatable, Hashable, Identifiable
         backdropImageTags = try c.decodeIfPresent([String].self, forKey: .backdropImageTags)
         parentBackdropItemId = try c.decodeIfPresent(String.self, forKey: .parentBackdropItemId)
         parentBackdropImageTags = try c.decodeIfPresent([String].self, forKey: .parentBackdropImageTags)
+        parentLogoItemId = try c.decodeIfPresent(String.self, forKey: .parentLogoItemId)
+        parentLogoImageTag = try c.decodeIfPresent(String.self, forKey: .parentLogoImageTag)
         useLogoAsTitle = try c.decodeIfPresent(Bool.self, forKey: .useLogoAsTitle)
         people = try c.decodeIfPresent([OSMPersonCredit].self, forKey: .people)
         chapters = try c.decodeIfPresent([OSMChapterMarker].self, forKey: .chapters)
@@ -625,10 +663,33 @@ public struct OSMMediaItem: Sendable, Codable, Equatable, Hashable, Identifiable
         return "第 \(ep) 集"
     }
 
-    public var primaryRatingText: String? {
-        if let score = doubanRating ?? communityRating ?? tmdbRating ?? imdbRating, score > 0 {
-            return String(format: "%.1f", score)
+    /// The scores there are. `communityRating` is left out: it does not say where it comes from.
+    public var ratings: [OSMRating] {
+        var result: [OSMRating] = []
+        for (source, score) in [(OSMRating.Source.douban, doubanRating), (.imdb, imdbRating), (.tmdb, tmdbRating)] {
+            if let score, score > 0 { result.append(OSMRating(source: source, text: String(format: "%.1f", score))) }
         }
-        return nil
+        if let criticRating, (0...100).contains(criticRating) {
+            result.append(OSMRating(source: criticRating < 60 ? .rottenTomato : .freshTomato, text: "\(criticRating)%"))
+        }
+        return result
     }
+}
+
+public struct OSMRating: Sendable, Equatable {
+    public enum Source: Sendable {
+        case douban, imdb, tmdb, freshTomato, rottenTomato
+
+        public var label: String {
+            switch self {
+            case .douban: return "豆瓣"
+            case .imdb: return "IMDb"
+            case .tmdb: return "TMDb"
+            case .freshTomato, .rottenTomato: return "烂番茄"
+            }
+        }
+    }
+
+    public let source: Source
+    public let text: String
 }

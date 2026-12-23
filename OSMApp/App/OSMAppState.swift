@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import OSMCore
 import OSMDesignSystem
+import OSMPlayer
 import SwiftUI
 
 #if os(iOS)
@@ -50,23 +51,47 @@ public struct OSMPlaybackLaunch: Identifiable, Equatable {
     public let id = UUID()
     public let item: OSMMediaItem
     public let preferredSourceId: String?
+    public let tracks: OSMInitialTracks?
     public let startFromBeginning: Bool
+    /// The list a music video was opened from.
+    public let musicVideos: OSMMusicQueue?
 
-    public init(item: OSMMediaItem, preferredSourceId: String? = nil, startFromBeginning: Bool = false) {
+    public init(
+        item: OSMMediaItem, preferredSourceId: String? = nil, tracks: OSMInitialTracks? = nil,
+        startFromBeginning: Bool = false, musicVideos: OSMMusicQueue? = nil
+    ) {
         self.item = item
         self.preferredSourceId = preferredSourceId
+        self.tracks = tracks
         self.startFromBeginning = startFromBeginning
+        self.musicVideos = musicVideos
+    }
+}
+
+enum OSMServerEditError: LocalizedError {
+    case addressInUse
+    case otherServer(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .addressInUse: return "已经保存过这个地址的服务器"
+        case .otherServer(let name): return "这个地址是另一台服务器「\(name)」，请用「添加新服务器」登录"
+        }
     }
 }
 
 public struct OSMActiveSession {
     public let id: UUID
-    public let account: OSMSavedAccount
+    public var account: OSMSavedAccount
     public let user: OSMUser
     public let api: OSMAPIClient
     public let accessToken: String
     public var resolvedBaseURL: String
     public let isEphemeral: Bool
+
+    var preferenceScope: OSMPreferenceScope {
+        OSMPreferenceScope(serverId: account.serverId, serverEntry: account.serverEntry, userId: user.id)
+    }
 }
 
 @MainActor
@@ -83,6 +108,21 @@ public final class OSMAppState {
             pendingUserDataChanges = []
             userDataChanges = []
             actionNotice = nil
+            statusNotice = nil
+            refreshTarget = nil
+            deletion = nil
+            preferences = nil
+            confirmedPreferences = nil
+            preferencesError = nil
+            preferencesTask = nil
+            preferencesLocked = false
+            ingestMonitor.stop()
+            discoveryStates = [:]
+            tabPaths = [:]
+            unsentStops = [:]
+            stopDeliveryTask?.cancel()
+            stopDeliveryTask = nil
+            if activeSession != nil { loadUnsentStops() }
         }
     }
     public private(set) var savedAccounts: [OSMSavedAccount] = []
@@ -96,12 +136,7 @@ public final class OSMAppState {
     public var accessToken: String { activeSession?.accessToken ?? "" }
 
     public var preferenceScope: OSMPreferenceScope {
-        guard let session = activeSession else { return .global }
-        return OSMPreferenceScope(
-            serverId: session.account.serverId,
-            serverEntry: session.account.serverEntry,
-            userId: session.user.id
-        )
+        activeSession?.preferenceScope ?? .global
     }
 
     public var selectedTab: OSMRootTab = .home
@@ -117,15 +152,39 @@ public final class OSMAppState {
     public var addAccountModalUsername: String?
     public var addAccountSheetPresented = false
     public let musicPlayer = OSMMusicPlayerManager()
+    /// Bumped after a playlist has been created, deleted or filled here.
+    public private(set) var musicPlaylistsRevision = 0
     public var homeRefreshRevision: Int = 0
+    /// Pages opened on each tab.
+    var tabPaths: [OSMRootTab: NavigationPath] = [:]
+    /// Ends of playbacks the server could not be told, by item. Kept until it has them.
+    private(set) var unsentStops: [String: OSMUnsentStop] = [:]
+    @ObservationIgnored private var stopDeliveryTask: Task<Void, Never>?
+    let ingestMonitor: OSMIngestMonitor
+    /// What was subscribed to or has come in since the lists showing it were loaded, by `OSMDiscoveryItem.id`.
+    private var discoveryStates: [String: OSMDiscoveryState] = [:]
+    /// Bumped when a resource asked for here has come in.
+    public private(set) var discoveryRevision = 0
     /// Bumped once the server has committed a played / favorite / progress change.
     public private(set) var userStateRevision: Int = 0
+    /// Bumped when only the server knows what has changed, as after playback.
+    public private(set) var unknownStateRevision: Int = 0
     /// Changes confirmed by the server, in order, for screens to merge into their loaded items.
     public private(set) var userDataChanges: [OSMUserDataChange] = []
     /// Changes still in flight. Only overlaid while rendering, so a failure rolls back exactly.
     private var pendingUserDataChanges: [OSMUserDataChange] = []
     private var userDataTask: Task<Void, Never>?
     public var actionNotice: String?
+    /// How a request to the server is coming along.
+    var statusNotice: String?
+    /// The item whose refresh is being asked about.
+    var refreshTarget: OSMMediaItem?
+    /// The deletion to be confirmed.
+    var deletion: OSMDeletion?
+    /// The item last deleted from here, for its page to close.
+    private(set) var deletedItemId: String?
+    private(set) var folderCoversRevision = 0
+    private var isGeneratingCover = false
     public var authErrorMessage: String?
     public var lastServerEntry: String = ""
     public var rememberAccountDefault: Bool = true
@@ -133,11 +192,32 @@ public final class OSMAppState {
 
     // Appearance & playback settings
     public var accentColor: Color = OSMTheme.emerald
-    public var followServerAccent = true
     public var pureBlackMode = false
-    public var skipMode: OSMSkipMode = .showButton
+    /// The account's preferences on the server, including changes on their way there. `nil` until read.
+    public private(set) var preferences: OSMClientPreferences?
+    /// Why the preferences could not be read the last time.
+    public private(set) var preferencesError: String?
+    private var confirmedPreferences: OSMClientPreferences? {
+        didSet {
+            // These decide what the server puts on the home page.
+            let shelves: (OSMClientPreferences) -> [Bool] = {
+                [$0.playback.hideWatchedLatest, $0.playback.showPlaceholderItems, $0.playback.showTotalEpisodeCount]
+            }
+            if let old = oldValue, let new = confirmedPreferences, shelves(old) != shelves(new) {
+                homeRefreshRevision += 1
+            }
+        }
+    }
+    /// This device keeps the preferences as they were when locked, whatever changes in the account.
+    public private(set) var preferencesLocked = false
+    /// The latest change being saved, after all earlier ones.
+    private var preferencesTask: Task<Void, Never>?
+    private var preferencesRevision = 0
 
     private var sseTask: Task<Void, Never>?
+    /// The session with a refresh on its way.
+    private var pendingHomeRefresh: UUID?
+    private var lastHomeRefresh: Date?
     private var sessionTransitionNonce: UInt64 = 0
 
     public init(
@@ -146,6 +226,8 @@ public final class OSMAppState {
     ) {
         self.sessionStore = sessionStore
         self.preferencesStore = preferencesStore
+        ingestMonitor = OSMIngestMonitor(store: preferencesStore)
+        ingestMonitor.onIngested = { [weak self] run, updates in self?.didIngest(updates, for: run) }
     }
 
     public var isLoggedIn: Bool {
@@ -157,7 +239,12 @@ public final class OSMAppState {
     }
 
     public var canDiscover: Bool {
-        currentUser?.tvPermissions?.canDiscover == true || isAdmin
+        hasDiscoveryAccess || isAdmin
+    }
+
+    /// Whether the server lets this account search TMDb, subscribe and get resources.
+    var hasDiscoveryAccess: Bool {
+        currentUser?.tvPermissions?.canDiscover == true
     }
 
     public var visibleTabs: [OSMRootTab] {
@@ -176,7 +263,6 @@ public final class OSMAppState {
         savePasswordDefault = await sessionStore.savePasswordPreference()
 
         guard let restored = await sessionStore.activeAccount() else {
-            skipMode = await preferencesStore.skipMode(scope: .global)
             return
         }
 
@@ -350,6 +436,41 @@ public final class OSMAppState {
         savedAccounts = await sessionStore.savedAccounts()
     }
 
+    /// Changes a saved server's address or name. Its accounts stay signed in, so a new address has to lead to the same server.
+    public func updateServer(_ server: OSMSavedServer, entry: String, name: String) async throws {
+        let entry = OSMURLNormalizer.normalizeBaseURL(entry)
+        var serverId = server.serverId
+        if entry != server.serverEntry {
+            guard !savedServers.contains(where: { $0.id == entry.lowercased() && $0.id != server.id }) else {
+                throw OSMServerEditError.addressInUse
+            }
+            let probed = try await OSMAPIClient(serverEntry: entry, identity: await makeIdentity()).probeAndRegister()
+            guard serverId.isEmpty || probed.serverId == serverId else { throw OSMServerEditError.otherServer(probed.serverName) }
+            serverId = probed.serverId
+        }
+        let updated = OSMSavedServer(serverEntry: entry, serverId: serverId, serverName: name, lastUsedAt: server.lastUsedAt)
+
+        let nonce = nextTransitionNonce()
+        var movedSession: OSMActiveSession?
+        if let current = activeSession, current.account.serverEntry.lowercased() == server.id, entry != server.serverEntry {
+            // Tried out before anything is saved.
+            movedSession = try await verifyAndBuildSession(
+                account: current.account.moved(to: updated), token: current.accessToken, isEphemeral: current.isEphemeral
+            )
+        }
+        guard nonce == sessionTransitionNonce else { return }
+        try await sessionStore.updateServer(server, to: updated)
+        savedAccounts = await sessionStore.savedAccounts()
+        savedServers = await sessionStore.savedServers()
+        lastServerEntry = await sessionStore.lastServerEntry()
+        guard nonce == sessionTransitionNonce else { return }
+        if let movedSession {
+            await commitSession(movedSession, persistAsActive: !movedSession.isEphemeral)
+        } else if let account = activeSession?.account, account.serverEntry.lowercased() == server.id {
+            activeSession?.account = account.moved(to: updated)
+        }
+    }
+
     public func presentAddAccount(forServer serverEntry: String? = nil, username: String? = nil) {
         addAccountModalServerURL = serverEntry
         addAccountModalUsername = username
@@ -393,7 +514,10 @@ public final class OSMAppState {
         savedServers = await sessionStore.savedServers()
     }
 
-    public func play(item: OSMMediaItem, sourceId: String? = nil, startFromBeginning: Bool = false) {
+    public func play(
+        item: OSMMediaItem, sourceId: String? = nil, tracks: OSMInitialTracks? = nil, startFromBeginning: Bool = false,
+        musicVideos: OSMMusicQueue? = nil
+    ) {
         if item.type == "Audio" {
             musicPlayer.play(track: item, in: [item], appState: self)
             return
@@ -401,7 +525,10 @@ public final class OSMAppState {
         musicPlayer.yieldToVideo()
         closeVideo()
         let playback = OSMVideoPlayback(
-            launch: OSMPlaybackLaunch(item: item, preferredSourceId: sourceId, startFromBeginning: startFromBeginning),
+            launch: OSMPlaybackLaunch(
+                item: item, preferredSourceId: sourceId, tracks: tracks, startFromBeginning: startFromBeginning,
+                musicVideos: musicVideos
+            ),
             appState: self
         )
         videoPlayback = playback
@@ -471,12 +598,223 @@ public final class OSMAppState {
 
     public func recordUserDataChange(_ change: OSMUserDataChange) {
         userDataChanges.append(change)
-        userStateDidChange()
+        userStateRevision += 1
+        homeRefreshRevision += 1
     }
 
     public func userStateDidChange() {
+        unknownStateRevision += 1
         userStateRevision += 1
         homeRefreshRevision += 1
+    }
+
+    // MARK: - Unsent Playback Reports
+
+    /// `scope` is the account that was playing, which may no longer be the current one.
+    func keepUnsentStop(_ stop: OSMUnsentStop, scope: OSMPreferenceScope) {
+        guard scope == preferenceScope else {
+            Task {
+                var stops = await preferencesStore.unsentStops(scope: scope)
+                stops[stop.payload.itemId] = stop
+                await preferencesStore.setUnsentStops(stops, scope: scope)
+            }
+            return
+        }
+        unsentStops[stop.payload.itemId] = stop
+        saveUnsentStops()
+        deliverUnsentStops()
+    }
+
+    private func loadUnsentStops() {
+        let sessionID = sessionID
+        let scope = preferenceScope
+        Task {
+            let stops = await preferencesStore.unsentStops(scope: scope)
+            guard self.sessionID == sessionID, !stops.isEmpty else { return }
+            unsentStops.merge(stops) { new, _ in new }
+            deliverUnsentStops()
+        }
+    }
+
+    private func saveUnsentStops() {
+        let stops = unsentStops
+        let scope = preferenceScope
+        Task { await preferencesStore.setUnsentStops(stops, scope: scope) }
+    }
+
+    /// Tries until the server has them all.
+    private func deliverUnsentStops() {
+        guard stopDeliveryTask == nil, let api else { return }
+        stopDeliveryTask = Task {
+            while !unsentStops.isEmpty {
+                for (itemId, stop) in unsentStops {
+                    let isDone = await api.deliver(stop)
+                    guard !Task.isCancelled else { return }
+                    guard isDone else { break }
+                    // Played again in the meantime, there may be a newer one.
+                    if unsentStops[itemId]?.date == stop.date { unsentStops[itemId] = nil }
+                    saveUnsentStops()
+                    userStateDidChange()
+                }
+                guard !unsentStops.isEmpty else { break }
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { return }
+            }
+            stopDeliveryTask = nil
+        }
+    }
+
+    // MARK: - Maintenance
+
+    func refreshMetadata(of item: OSMMediaItem, _ action: OSMMetadataRefresh) {
+        maintain("刷新") { api, sessionID in
+            let result = try await api.refreshMetadata(itemId: item.id, action: action)
+            guard self.sessionID == sessionID else { return }
+            guard result.submitted else {
+                self.statusNotice = result.reason == "task_already_running" ? "已有刷新任务正在进行，请稍后再试" : "「\(item.name)」没有需要刷新的内容"
+                return
+            }
+            self.statusNotice = "「\(item.name)」开始刷新，完成后会提示"
+            if let runId = result.runId {
+                guard let status = await self.refreshResult(itemId: item.id, runId: runId, api: api, sessionID: sessionID) else { return }
+                switch status {
+                case "succeeded": self.statusNotice = "「\(item.name)」已刷新"
+                case "partial": self.actionNotice = "「\(item.name)」只刷新了一部分"
+                case "cancelled": self.actionNotice = "「\(item.name)」的刷新已取消"
+                default: self.actionNotice = "「\(item.name)」刷新失败"
+                }
+            }
+            self.userStateDidChange()
+        }
+    }
+
+    /// `nil` when it cannot be told: the account has changed, or the server does not answer or takes very long.
+    private func refreshResult(itemId: String, runId: Int, api: OSMAPIClient, sessionID: UUID) async -> String? {
+        for _ in 0..<200 {
+            try? await Task.sleep(for: .seconds(3))
+            guard self.sessionID == sessionID else { return nil }
+            if let status = try? await api.fetchRefreshStatus(itemId: itemId, runId: runId), status.finished {
+                return self.sessionID == sessionID ? status.status : nil
+            }
+        }
+        return nil
+    }
+
+    func scan(_ library: OSMMediaItem) {
+        maintain("扫描") { api, sessionID in
+            try await api.scanLibrary(id: library.id)
+            guard self.sessionID == sessionID else { return }
+            self.statusNotice = "已提交「\(library.name)」的扫描任务"
+        }
+    }
+
+    func generateCover(of folder: OSMMediaItem, in library: OSMMediaItem) {
+        guard !isGeneratingCover else {
+            statusNotice = "正在生成另一个封面，请稍候"
+            return
+        }
+        isGeneratingCover = true
+        statusNotice = "正在生成「\(folder.name)」的封面…"
+        maintain("生成封面") { api, sessionID in
+            defer { self.isGeneratingCover = false }
+            try await api.generateFolderCover(libraryId: library.id, folderId: folder.id)
+            guard self.sessionID == sessionID else { return }
+            self.statusNotice = "「\(folder.name)」的封面已生成"
+            self.folderCoversRevision += 1
+        }
+    }
+
+    /// Reads the item first: lists do not say which versions there are.
+    func requestDeletion(of item: OSMMediaItem) {
+        maintain("删除") { api, sessionID in
+            let detail = try await api.fetchItemDetail(itemId: item.id)
+            guard self.sessionID == sessionID else { return }
+            self.deletion = OSMDeletion(item: detail)
+        }
+    }
+
+    func delete(_ deletion: OSMDeletion) {
+        maintain("删除") { api, sessionID in
+            do {
+                try await api.deleteItem(itemId: deletion.item.id, sourceId: deletion.version?.id)
+            } catch OSMAPIError.transportError {
+                // The server may have deleted it all the same.
+                guard self.sessionID == sessionID else { return }
+                self.actionNotice = "没有收到服务器的答复，「\(deletion.item.name)」可能已删除，请刷新确认"
+                self.userStateDidChange()
+                return
+            }
+            guard self.sessionID == sessionID else { return }
+            self.statusNotice = "已提交「\(deletion.item.name)」的删除任务"
+            if deletion.version == nil { self.deletedItemId = deletion.item.id }
+            // Done in the background, usually by then.
+            try? await Task.sleep(for: .seconds(3))
+            guard self.sessionID == sessionID else { return }
+            self.userStateDidChange()
+        }
+    }
+
+    private func maintain(_ name: String, _ action: @escaping (OSMAPIClient, UUID) async throws -> Void) {
+        guard let api, let sessionID else { return }
+        Task {
+            do {
+                try await action(api, sessionID)
+            } catch {
+                guard self.sessionID == sessionID else { return }
+                statusNotice = nil
+                actionNotice = "\(name)失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Discovery
+
+    func displayed(_ item: OSMDiscoveryItem) -> OSMDiscoveryItem {
+        guard let state = discoveryStates[item.id] else { return item }
+        var item = item
+        item.state = state
+        return item
+    }
+
+    /// Fresh from the server, these already have their latest state.
+    func didLoad(_ items: [OSMDiscoveryItem]) {
+        for item in items { discoveryStates[item.id] = nil }
+    }
+
+    func didSubscribe(to item: OSMDiscoveryItem) {
+        var state = displayed(item).state
+        state.status = .wanted
+        discoveryStates[item.id] = state
+    }
+
+    /// Opens a page of the library on the home tab, from wherever a notice was tapped.
+    func openOnHome(itemId: String) {
+        dismissSheets()
+        searchPresented = false
+        selectedTab = .home
+        tabPaths[.home, default: NavigationPath()].append(OSMDiscoveryRoute.library(itemId: itemId))
+    }
+
+    /// Opens a tab, or goes back to its first page when it is the open one, as in the system's apps.
+    func select(_ tab: OSMRootTab) {
+        if selectedTab == tab { tabPaths[tab] = NavigationPath() }
+        selectedTab = tab
+    }
+
+    private func didIngest(_ updates: [OSMIngestUpdate], for run: OSMAcquireRun) {
+        guard let api, let sessionID, let update = updates.first else { return }
+        Task {
+            // Of a series only episodes come in.
+            let itemId = update.seriesName.isEmpty
+                ? update.itemId
+                : (try? await api.fetchItemDetail(itemId: update.itemId))?.seriesId
+            guard self.sessionID == sessionID else { return }
+            var state = discoveryStates[run.itemId] ?? OSMDiscoveryState()
+            state.isInLibrary = true
+            state.mediaItemId = itemId ?? state.mediaItemId
+            discoveryStates[run.itemId] = state
+            discoveryRevision += 1
+        }
     }
 
     /// "Play" from a poster: a series or season first asks the server which episode is next.
@@ -498,8 +836,8 @@ public final class OSMAppState {
                         seasonId = OSMSeriesPlayback.defaultSeasonId(target: nil, seasons: try await api.fetchSeasons(seriesId: seriesId))
                     }
                     if let seasonId {
-                        let episodes = try await api.fetchEpisodes(seriesId: seriesId, seasonId: seasonId).items.filter(\.isPlayable)
-                        target = episodes.first { $0.userData?.played != true } ?? target ?? episodes.first
+                        let page = try await api.fetchOpeningEpisodes(seriesId: seriesId, seasonId: seasonId, anchorId: nil)
+                        target = page.firstUnwatched ?? target ?? page.items.first(where: \.isPlayable)
                     }
                 }
                 guard self.sessionID == sessionID else { return }
@@ -515,8 +853,42 @@ public final class OSMAppState {
         }
     }
 
-    public func playMusic(track: OSMMediaItem, in tracks: [OSMMediaItem], mode: OSMMusicPlayMode? = nil) {
-        musicPlayer.play(track: track, in: tracks, mode: mode, appState: self)
+    public func playMusic(
+        track: OSMMediaItem, in tracks: [OSMMediaItem], rest: OSMMusicListRest? = nil, mode: OSMMusicPlayMode? = nil
+    ) {
+        musicPlayer.play(track: track, in: tracks, rest: rest, mode: mode, appState: self)
+    }
+
+    /// Plays a music video and then the ones after it. `rest` is what the list still has on the server after `videos`.
+    public func playMusicVideo(_ video: OSMMediaItem, in videos: [OSMMediaItem], rest: OSMMusicListRest? = nil) {
+        play(item: video, musicVideos: OSMMusicQueue(startingAt: video, in: videos, rest: rest))
+    }
+
+    // MARK: - Music Playlists
+
+    public func createMusicPlaylist(name: String) async throws -> OSMMusicGroup {
+        guard let api else { throw OSMAPIError.unauthorized("请先登录") }
+        let playlist = try await api.createMusicPlaylist(name: name)
+        musicPlaylistsRevision += 1
+        return playlist
+    }
+
+    public func deleteMusicPlaylist(_ playlist: OSMMusicGroup) async throws {
+        guard let api else { return }
+        try await api.deleteMusicPlaylist(key: playlist.key)
+        musicPlayer.playlistWasDeleted(playlist.key)
+        musicPlaylistsRevision += 1
+    }
+
+    public func setMusicPlaylist(_ playlist: OSMMusicGroup, contains track: OSMMediaItem, _ isIncluded: Bool) async throws {
+        guard let api else { return }
+        if isIncluded {
+            try await api.addToMusicPlaylist(key: playlist.key, itemId: track.id)
+        } else {
+            try await api.removeFromMusicPlaylist(key: playlist.key, itemId: track.id)
+            musicPlayer.playlistLostItem(track.id, playlist: playlist.key)
+        }
+        musicPlaylistsRevision += 1
     }
 
     public func musicArtworkURL(for group: OSMMusicGroup, maxWidth: Int = 400) -> URL? {
@@ -550,6 +922,11 @@ public final class OSMAppState {
         )
     }
 
+    /// The width of a poster, or the narrowest one of a grid, in the card size chosen by the user.
+    func posterWidth(_ width: CGFloat) -> CGFloat {
+        width * (preferences?.cardSize ?? .medium).scale
+    }
+
     public func imageURL(for item: OSMMediaItem, type: String = "Primary", maxWidth: Int = 480) -> URL? {
         guard !resolvedBaseURL.isEmpty else { return nil }
         return OSMPlaybackAddressResolver.imageURL(
@@ -558,6 +935,14 @@ public final class OSMAppState {
             item: item,
             type: type,
             maxWidth: maxWidth
+        )
+    }
+
+    /// A picture of TMDb by its path, by way of the server.
+    func discoveryImageURL(_ path: String, tmdbSize: String = "w342", maxWidth: Int = 360) -> URL? {
+        guard !resolvedBaseURL.isEmpty else { return nil }
+        return OSMPlaybackAddressResolver.tmdbProxyImageURL(
+            serverBaseURL: resolvedBaseURL, path: path, tmdbSize: tmdbSize, maxWidth: maxWidth
         )
     }
 
@@ -581,10 +966,76 @@ public final class OSMAppState {
         )
     }
 
-    public func updateSkipMode(_ mode: OSMSkipMode) {
-        skipMode = mode
-        let scope = preferenceScope
-        Task { await preferencesStore.setSkipMode(mode, scope: scope) }
+    // MARK: - Account Preferences
+
+    /// Picks up what has been changed in the web client or on another device.
+    public func refreshPreferences() async {
+        guard let session = activeSession, preferencesTask == nil, !preferencesLocked else { return }
+        let revision = preferencesRevision
+        var loaded: OSMClientPreferences?
+        var failure: String?
+        do {
+            loaded = try await session.api.fetchClientPreferences()
+        } catch {
+            failure = error.localizedDescription
+        }
+        // What was read before a change made here in the meantime is out of date.
+        guard sessionID == session.id, revision == preferencesRevision else { return }
+        preferencesError = failure
+        if let loaded {
+            await confirmPreferences(loaded)
+        } else if preferences == nil {
+            accentColor = OSMTheme.emerald
+        }
+    }
+
+    /// Shows the change immediately, then saves it for all of the account's devices; on failure it is taken back.
+    public func updatePreference(_ change: OSMPreferenceChange) {
+        guard let session = activeSession, let current = preferences, !preferencesLocked else { return }
+        preferences = current.applying(change)
+        preferencesRevision += 1
+        let revision = preferencesRevision
+        let previous = preferencesTask
+        preferencesTask = Task {
+            await previous?.value
+            guard sessionID == session.id else { return }
+            var saved: OSMClientPreferences?
+            do {
+                saved = try await session.api.savePreference(change)
+            } catch {
+                guard sessionID == session.id else { return }
+                actionNotice = "偏好设置未能保存，已恢复原状态：\(error.localizedDescription)"
+            }
+            guard sessionID == session.id else { return }
+            confirmedPreferences = saved ?? confirmedPreferences
+            // Later changes are not part of this answer yet.
+            guard revision == preferencesRevision, let confirmed = confirmedPreferences else { return }
+            preferencesTask = nil
+            await confirmPreferences(confirmed)
+        }
+    }
+
+    /// Keeps the current preferences on this device, or follows the account again.
+    public func setPreferencesLocked(_ locked: Bool) async {
+        await preferencesTask?.value
+        guard let session = activeSession, locked != preferencesLocked,
+              let snapshot = confirmedPreferences else { return }
+        preferencesLocked = locked
+        // An answer still on its way would replace the snapshot.
+        preferencesRevision += 1
+        await preferencesStore.setLockedPreferences(locked ? snapshot : nil, scope: session.preferenceScope)
+        await session.api.lockPreferences(locked ? snapshot : nil)
+        if !locked, sessionID == session.id {
+            await refreshPreferences()
+        }
+    }
+
+    private func confirmPreferences(_ confirmed: OSMClientPreferences) async {
+        confirmedPreferences = confirmed
+        preferences = confirmed
+        accentColor = OSMTheme.color(fromHex: confirmed.themeColor)
+        // Where the player reads it.
+        await preferencesStore.setSkipMode(confirmed.skipMode, scope: preferenceScope)
     }
 
     // MARK: - Private
@@ -660,9 +1111,17 @@ public final class OSMAppState {
             await previousAPI.setEndpointChangeHandler(nil)
         }
 
+        // Before the first page asks for anything.
+        let locked = await preferencesStore.lockedPreferences(scope: newSession.preferenceScope)
+        await newSession.api.lockPreferences(locked)
+
         // Atomic swap: UI, API, user, token, and resolvedBaseURL now come from one verified snapshot.
         self.activeSession = newSession
         self.authErrorMessage = nil
+        if let locked {
+            preferencesLocked = true
+            await confirmPreferences(locked)
+        }
 
         let boundSessionId = newSession.id
         await newSession.api.setEndpointChangeHandler { [weak self] newEndpoint in
@@ -689,27 +1148,25 @@ public final class OSMAppState {
             lastServerEntry = newSession.account.serverEntry
         }
 
-        skipMode = await preferencesStore.skipMode(scope: preferenceScope)
-
-        await refreshAppearance(for: boundSessionId)
+        await refreshPreferences()
         startHomeEventsSSE(for: boundSessionId)
+        guard activeSession?.id == boundSessionId else { return }
+        await ingestMonitor.start(api: newSession.api, scope: preferenceScope)
     }
 
-    private func refreshAppearance(for expectedSessionId: UUID) async {
-        guard followServerAccent,
-              let session = activeSession,
-              session.id == expectedSessionId else {
-            if activeSession?.id == expectedSessionId {
-                accentColor = OSMTheme.emerald
-            }
-            return
-        }
-        let appearance = try? await session.api.fetchServerAppearance()
-        guard activeSession?.id == expectedSessionId else { return }
-        if let hex = appearance?.themeColor, !hex.isEmpty {
-            accentColor = OSMTheme.color(fromHex: hex)
-        } else {
-            accentColor = OSMTheme.emerald
+    /// Refreshes at most every 30 seconds: a scan and the playback progress announce every single change.
+    private func homeDidChange(in sessionID: UUID) {
+        guard pendingHomeRefresh != sessionID else { return }
+        pendingHomeRefresh = sessionID
+        let elapsed = lastHomeRefresh.map { Date.now.timeIntervalSince($0) } ?? .infinity
+        Task {
+            try? await Task.sleep(for: .seconds(max(2, 30 - elapsed)))
+            guard self.sessionID == sessionID else { return }
+            pendingHomeRefresh = nil
+            // Closing the player refreshes as well.
+            guard videoPlayback == nil else { return }
+            lastHomeRefresh = .now
+            homeRefreshRevision += 1
         }
     }
 
@@ -719,11 +1176,16 @@ public final class OSMAppState {
         let stream = OSMHomeEventsStream(api: session.api)
         let accountId = session.account.id
         sseTask = Task { [weak self] in
+            var lastRevision: String?
             for await event in stream.events() {
                 guard let self, !Task.isCancelled, self.activeSession?.id == expectedSessionId else { break }
                 switch event {
-                case .home:
-                    self.homeRefreshRevision += 1
+                case .home(let revision):
+                    // Every connection starts with the current revision.
+                    defer { lastRevision = revision }
+                    guard let lastRevision, lastRevision != revision else { continue }
+                    self.homeDidChange(in: expectedSessionId)
+                    self.ingestMonitor.libraryDidChange()
                 case .items:
                     self.homeRefreshRevision += 1
                 case .authExpired:

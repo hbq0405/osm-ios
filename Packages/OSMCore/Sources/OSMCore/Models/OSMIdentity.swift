@@ -12,7 +12,7 @@ public struct OSMClientIdentity: Sendable, Codable, Equatable {
 
     public init(
         clientName: String = "OSM iOS",
-        appVersion: String = "0.2.0",
+        appVersion: String = "0.3.0",
         deviceId: String,
         deviceName: String = "iPhone",
         userAgent: String? = nil
@@ -106,6 +106,23 @@ public struct OSMSavedAccount: Sendable, Codable, Identifiable, Equatable, Hasha
         self.hasMusicLibrary = hasMusicLibrary
         self.privateAccount = privateAccount
         self.lastUsedAt = lastUsedAt
+    }
+
+    /// The same account after its server was given another address or name.
+    public func moved(to server: OSMSavedServer) -> OSMSavedAccount {
+        OSMSavedAccount(
+            serverEntry: server.serverEntry,
+            serverId: server.serverId,
+            serverName: server.serverName,
+            userId: userId,
+            username: username,
+            primaryImageTag: primaryImageTag,
+            isAdministrator: isAdministrator,
+            canDiscover: canDiscover,
+            hasMusicLibrary: hasMusicLibrary,
+            privateAccount: privateAccount,
+            lastUsedAt: lastUsedAt
+        )
     }
 }
 

@@ -13,7 +13,7 @@ extension View {
         modifier(OSMUserDataChangeModifier(apply: apply))
     }
 
-    /// Transient notice for actions that failed and were rolled back.
+    /// Transient notices: actions that failed and were rolled back, and what has come into the library.
     func osmActionNotice() -> some View {
         modifier(OSMActionNoticeModifier())
     }
@@ -69,6 +69,7 @@ private struct OSMItemMenuModifier: ViewModifier {
                     Label("从继续观看移除", systemImage: "minus.circle")
                 }
             }
+            OSMMaintenanceMenuItems(item: item)
         }
     }
 }
@@ -88,27 +89,95 @@ private struct OSMUserDataChangeModifier: ViewModifier {
 private struct OSMActionNoticeModifier: ViewModifier {
     @Environment(OSMAppState.self) private var appState
 
+    /// Waits while something covers this page.
+    private var ingestNotice: OSMIngestNotice? {
+        let isCovered = appState.activePlayback != nil || appState.activeWebBridge != nil
+            || appState.musicPlayerSheetPresented || appState.accountSwitcherPresented || appState.addAccountSheetPresented
+        return isCovered ? nil : appState.ingestMonitor.notices.first
+    }
+
     func body(content: Content) -> some View {
         content
             .overlay(alignment: .top) {
-                if let notice = appState.actionNotice {
-                    Label(notice, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(OSMTheme.textPrimary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .osmGlassCard(cornerRadius: 16, tint: OSMTheme.crimson)
-                        .padding(.horizontal, 18)
-                        .padding(.top, 8)
-                        .onTapGesture { appState.actionNotice = nil }
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                VStack(spacing: 8) {
+                    if let notice = appState.actionNotice {
+                        Label(notice, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(OSMTheme.textPrimary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .osmGlassCard(cornerRadius: 16, tint: OSMTheme.crimson)
+                            .onTapGesture { appState.actionNotice = nil }
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    if let notice = appState.statusNotice {
+                        Label(notice, systemImage: "info.circle.fill")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(OSMTheme.textPrimary)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .osmGlassCard(cornerRadius: 16, tint: appState.accentColor)
+                            .onTapGesture { appState.statusNotice = nil }
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    if let notice = ingestNotice {
+                        ingestCard(notice)
+                            .id(notice.id)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
             }
             .animation(.easeInOut(duration: 0.2), value: appState.actionNotice)
+            .animation(.easeInOut(duration: 0.2), value: appState.statusNotice)
+            .animation(.easeInOut(duration: 0.2), value: ingestNotice)
             .task(id: appState.actionNotice) {
                 guard appState.actionNotice != nil else { return }
                 try? await Task.sleep(for: .seconds(4))
                 if !Task.isCancelled { appState.actionNotice = nil }
             }
+            .task(id: appState.statusNotice) {
+                guard appState.statusNotice != nil else { return }
+                try? await Task.sleep(for: .seconds(4))
+                if !Task.isCancelled { appState.statusNotice = nil }
+            }
+            .task(id: ingestNotice) {
+                guard let notice = ingestNotice else { return }
+                try? await Task.sleep(for: .seconds(6))
+                if !Task.isCancelled { appState.ingestMonitor.dismiss(notice) }
+            }
+    }
+
+    private func ingestCard(_ notice: OSMIngestNotice) -> some View {
+        Button {
+            appState.ingestMonitor.dismiss(notice)
+            if let itemId = notice.itemId { appState.openOnHome(itemId: itemId) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: notice.isFailure ? "exclamationmark.triangle.fill" : "tray.and.arrow.down.fill")
+                    .foregroundStyle(notice.isFailure ? OSMTheme.crimson : appState.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(notice.title).fontWeight(.semibold)
+                    Text(notice.message)
+                        .foregroundStyle(OSMTheme.textSecondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+                if notice.itemId != nil {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(OSMTheme.textSecondary)
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(OSMTheme.textPrimary)
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+            .osmGlassCard(cornerRadius: 16, tint: notice.isFailure ? OSMTheme.crimson : appState.accentColor)
+        }
+        .buttonStyle(.plain)
     }
 }

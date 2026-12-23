@@ -53,6 +53,12 @@ This project integrates the following third-party Swift Package Manager dependen
    - Copyright: © 2014-2021 Adobe (http://www.adobe.com/)
    - License: **SIL Open Font License 1.1**, full text bundled as `NotoSansSC-LICENSE.txt`
 
+10. **ONNX Runtime** (`1.32.0`, linked **statically** into the app)
+    - Source: `https://github.com/microsoft/onnxruntime`, taken from the official NuGet package `Microsoft.ML.OnnxRuntime`
+    - Copyright: Copyright (c) Microsoft Corporation
+    - License: **MIT License**; its own third-party components are listed in `ThirdPartyNotices.txt` of that package
+    - Its telemetry to Microsoft is on by default and is switched off by the app before the library is first used (`ORT_DISABLE_TELEMETRY=1`)
+
 ---
 
 ### Distribution & Corresponding Source Note

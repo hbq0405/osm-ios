@@ -206,6 +206,7 @@ struct OSMPlayerSubtitleLayer: View {
 }
 
 struct OSMPlayerDanmakuLayer: View {
+    @Environment(OSMAppState.self) private var appState
     let session: OSMPlayerSession
     let isSpeedBoosted: Bool
 
@@ -216,7 +217,8 @@ struct OSMPlayerDanmakuLayer: View {
                 time: session.currentTime,
                 duration: session.duration,
                 isPlaying: session.status.isPlaying,
-                rate: isSpeedBoosted ? 2 : session.playbackRate
+                rate: isSpeedBoosted ? 2 : session.playbackRate,
+                themeColor: appState.accentColor
             )
         }
     }

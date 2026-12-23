@@ -21,11 +21,10 @@ struct OSMPhotosNavTarget: Hashable {
     let filter: OSMPhotosFilter
 }
 
-private struct OSMPhotoLightboxState: Identifiable, Equatable {
+struct OSMPhotoLightboxState: Identifiable, Equatable {
     let id = UUID()
     let photos: [OSMPhotoAsset]
     let initialPhotoId: Int
-    let startSlideshow: Bool
 }
 
 enum OSMPhotosTab: String, CaseIterable, Identifiable {
@@ -93,6 +92,7 @@ struct OSMPhotosLibraryView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var lightboxState: OSMPhotoLightboxState?
+    @State private var slideshowStart: OSMPhotoAsset?
     @State private var loadTask: Task<Void, Never>?
     @State private var activeRequestID: UInt64 = 0
 
@@ -181,9 +181,13 @@ struct OSMPhotosLibraryView: View {
             OSMPhotoAssetLightboxView(
                 photos: state.photos,
                 initialPhotoId: state.initialPhotoId,
-                startSlideshow: state.startSlideshow
+                loadMore: morePhotos
             )
             .environment(appState)
+        }
+        .fullScreenCover(item: $slideshowStart) { photo in
+            OSMPhotoSlideshowView(photos: photos, startingAt: photo.id, appState: appState, loadMore: morePhotos)
+                .environment(appState)
         }
         .refreshable {
             await loadCurrentTab(reset: true)
@@ -294,7 +298,7 @@ struct OSMPhotosLibraryView: View {
 
                 if let first = photos.first {
                     Button {
-                        lightboxState = OSMPhotoLightboxState(photos: photos, initialPhotoId: first.id, startSlideshow: true)
+                        slideshowStart = first
                     } label: {
                         Label("幻灯播放", systemImage: "play.rectangle.fill")
                             .font(.caption.weight(.bold))
@@ -346,7 +350,7 @@ struct OSMPhotosLibraryView: View {
                 LazyVGrid(columns: gridColumns, spacing: aspectStyle == .landscape ? 8 : 6) {
                     ForEach(photos) { photo in
                         Button {
-                            lightboxState = OSMPhotoLightboxState(photos: photos, initialPhotoId: photo.id, startSlideshow: false)
+                            lightboxState = OSMPhotoLightboxState(photos: photos, initialPhotoId: photo.id)
                         } label: {
                             OSMPhotoGridCell(
                                 photo: photo,
@@ -598,6 +602,13 @@ struct OSMPhotosLibraryView: View {
         }
     }
 
+    /// For the slideshow: all photos including the next page, or `nil` when there is none.
+    private func morePhotos() async -> [OSMPhotoAsset]? {
+        guard hasMore else { return nil }
+        await loadPhotos(reset: false)
+        return photos
+    }
+
     private func loadPhotos(reset: Bool) async {
         guard let api = appState.api else { return }
         if !reset && isLoading { return }
@@ -658,7 +669,7 @@ struct OSMPhotosLibraryView: View {
     }
 }
 
-private struct OSMPhotoGridCell: View {
+struct OSMPhotoGridCell: View {
     let photo: OSMPhotoAsset
     let url: URL?
     let aspectRatio: CGFloat
@@ -679,6 +690,8 @@ private struct OSMPhotoGridCell: View {
                 }
             }
             .clipped()
+            // The part cut off would still take the taps meant for the photos beside it.
+            .contentShape(Rectangle())
             .overlay(alignment: .bottomLeading) {
                 if photo.primaryBadgeText != nil || photo.displayDateText != nil {
                     VStack(alignment: .leading, spacing: 1) {
@@ -711,28 +724,29 @@ private struct OSMPhotoGridCell: View {
     }
 }
 
-// MARK: - Full-Screen Lightbox with Slideshow, Original Image Toggle & EXIF/Faces Info
+// MARK: - Full-Screen Lightbox with Original Image Toggle & EXIF/Faces Info
 
 struct OSMPhotoAssetLightboxView: View {
     @Environment(OSMAppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
 
     let photos: [OSMPhotoAsset]
+    let loadMore: () async -> [OSMPhotoAsset]?
     @State private var selectedId: Int
     @State private var chromeVisible = true
     @State private var useOriginal = false
-    @State private var isSlideshowRunning: Bool
-    @State private var slideshowTask: Task<Void, Never>?
+    @State private var showsSlideshow = false
+    @State private var enhancedPhoto: OSMPhotoAsset?
     @State private var showInfoSheet = false
     @State private var detail: OSMPhotoDetailResponse?
     @State private var isLoadingDetail = false
     @State private var detailTask: Task<Void, Never>?
     @State private var detailRequestID: UInt64 = 0
 
-    init(photos: [OSMPhotoAsset], initialPhotoId: Int, startSlideshow: Bool = false) {
+    init(photos: [OSMPhotoAsset], initialPhotoId: Int, loadMore: @escaping () async -> [OSMPhotoAsset]?) {
         self.photos = photos
+        self.loadMore = loadMore
         self._selectedId = State(initialValue: initialPhotoId)
-        self._isSlideshowRunning = State(initialValue: startSlideshow)
     }
 
     private var currentIndex: Int {
@@ -767,7 +781,6 @@ struct OSMPhotoAssetLightboxView: View {
                     // Top Bar
                     HStack(spacing: 10) {
                         Button {
-                            slideshowTask?.cancel()
                             dismiss()
                         } label: {
                             Image(systemName: "xmark")
@@ -791,20 +804,33 @@ struct OSMPhotoAssetLightboxView: View {
                             }
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.76))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         }
 
-                        Spacer()
+                        Spacer(minLength: 0)
 
                         Button {
-                            isSlideshowRunning.toggle()
-                            syncSlideshowLoop()
+                            showsSlideshow = true
                         } label: {
-                            Image(systemName: isSlideshowRunning ? "pause.fill" : "play.fill")
+                            Image(systemName: "play.fill")
                                 .font(.callout.weight(.semibold))
-                                .foregroundStyle(isSlideshowRunning ? appState.accentColor : .white)
+                                .foregroundStyle(.white)
                                 .frame(width: 38, height: 38)
                                 .osmGlassPill()
                         }
+                        .accessibilityLabel("从这张开始播放幻灯片")
+
+                        Button {
+                            enhancedPhoto = currentPhoto
+                        } label: {
+                            Image(systemName: "wand.and.stars")
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 38, height: 38)
+                                .osmGlassPill()
+                        }
+                        .accessibilityLabel("AI 画质修复")
 
                         Button {
                             useOriginal.toggle()
@@ -880,10 +906,16 @@ struct OSMPhotoAssetLightboxView: View {
                 .presentationDetents([.medium, .large])
                 .presentationBackground(.ultraThinMaterial)
         }
-        .onAppear {
-            if isSlideshowRunning {
-                syncSlideshowLoop()
+        .fullScreenCover(isPresented: $showsSlideshow) {
+            OSMPhotoSlideshowView(photos: photos, startingAt: selectedId, appState: appState, loadMore: loadMore) { photoId in
+                // It may have gone on to photos this page does not have.
+                if photos.contains(where: { $0.id == photoId }) { selectedId = photoId }
             }
+            .environment(appState)
+        }
+        .fullScreenCover(item: $enhancedPhoto) { photo in
+            OSMPhotoEnhanceView(photo: photo, api: appState.api)
+                .environment(appState)
         }
         .onChange(of: selectedId) { _, newId in
             detailTask?.cancel()
@@ -893,7 +925,6 @@ struct OSMPhotoAssetLightboxView: View {
             }
         }
         .onDisappear {
-            slideshowTask?.cancel()
             detailTask?.cancel()
         }
     }
@@ -970,23 +1001,6 @@ struct OSMPhotoAssetLightboxView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { showInfoSheet = false }
-                }
-            }
-        }
-    }
-
-    private func syncSlideshowLoop() {
-        slideshowTask?.cancel()
-        guard isSlideshowRunning, photos.count > 1 else { return }
-        slideshowTask = Task {
-            while !Task.isCancelled && isSlideshowRunning {
-                try? await Task.sleep(for: .seconds(3.5))
-                guard !Task.isCancelled, isSlideshowRunning else { break }
-                await MainActor.run {
-                    let nextIdx = (currentIndex + 1) % photos.count
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        selectedId = photos[nextIdx].id
-                    }
                 }
             }
         }

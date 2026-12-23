@@ -49,6 +49,7 @@ struct PhotoAndVideoLibraryView: View {
     @State private var totalCount = 0
     @State private var isLoading = false
     @State private var hasMore = true
+    @State private var errorMessage: String?
     @State private var folderFallbackUsed = false
     @State private var activeLightbox: PhotoLightboxLaunch?
     @State private var loadTask: Task<Void, Never>?
@@ -87,6 +88,9 @@ struct PhotoAndVideoLibraryView: View {
 
                 if isLoading && items.isEmpty {
                     ProgressView().tint(appState.accentColor)
+                        .frame(maxWidth: .infinity, minHeight: 220)
+                } else if let errorMessage, items.isEmpty {
+                    HomeSectionFailure(message: errorMessage) { await reload(reset: true) }
                         .frame(maxWidth: .infinity, minHeight: 220)
                 } else if items.isEmpty {
                     ContentUnavailableView(
@@ -137,6 +141,7 @@ struct PhotoAndVideoLibraryView: View {
         .task {
             if items.isEmpty, !isLoading { triggerReload(reset: true) }
         }
+        .onChange(of: appState.folderCoversRevision) { _, _ in triggerReload(reset: true) }
         .onUserDataChange { change in
             items = items.map { $0.applying(change) }
         }
@@ -258,6 +263,7 @@ struct PhotoAndVideoLibraryView: View {
                         .osmGlassCard(cornerRadius: 14)
                     }
                     .buttonStyle(.plain)
+                    .osmFolderMenu(folder, library: library)
                     .onAppear {
                         triggerPaginationIfNeeded(for: folder)
                     }
@@ -416,6 +422,7 @@ struct PhotoAndVideoLibraryView: View {
         }
 
         isLoading = true
+        errorMessage = nil
         defer {
             if activeRequestID == reqID {
                 isLoading = false
@@ -424,6 +431,7 @@ struct PhotoAndVideoLibraryView: View {
 
         let start = reset ? 0 : items.count
         var page: OSMItemsPage<OSMMediaItem>?
+        var failure: String?
 
         if (reqMode == .folders || (isNested && !isPhotoAlbum)) && !folderFallbackUsed {
             if let folderPage = try? await api.fetchLibraryFolders(
@@ -447,15 +455,19 @@ struct PhotoAndVideoLibraryView: View {
             let includeTypes: String? = isNested
                 ? nil
                 : (isPhotosLibrary ? "Photo,PhotoAlbum,Video" : "Video,Series,Photo,PhotoAlbum")
-            page = try? await api.fetchLibraryItems(
-                parentId: parent,
-                includeItemTypes: includeTypes,
-                sortBy: reqSortBy,
-                sortOrder: reqSortOrder,
-                startIndex: start,
-                limit: 60,
-                recursive: recursive
-            )
+            do {
+                page = try await api.fetchLibraryItems(
+                    parentId: parent,
+                    includeItemTypes: includeTypes,
+                    sortBy: reqSortBy,
+                    sortOrder: reqSortOrder,
+                    startIndex: start,
+                    limit: 60,
+                    recursive: recursive
+                )
+            } catch {
+                failure = error.localizedDescription
+            }
         }
 
         guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
@@ -469,6 +481,8 @@ struct PhotoAndVideoLibraryView: View {
             }
             totalCount = page.totalRecordCount
             hasMore = items.count < page.totalRecordCount && !page.items.isEmpty
+        } else {
+            errorMessage = failure
         }
     }
 

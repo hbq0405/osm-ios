@@ -67,40 +67,37 @@ struct ManageAndProfileView: View {
                     }
                 }
 
-                // Playback & Appearance Preferences
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("播放与外观偏好")
+                    Text("偏好设置")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(OSMTheme.textPrimary)
 
-                    VStack(spacing: 0) {
-                        HStack {
-                            Label("片头 / 广告跳过", systemImage: "forward.end.fill")
-                                .foregroundStyle(OSMTheme.textPrimary)
-                            Spacer()
-                            Picker("", selection: Binding(
-                                get: { appState.skipMode },
-                                set: { appState.updateSkipMode($0) }
-                            )) {
-                                ForEach(OSMSkipMode.allCases, id: \.rawValue) { mode in
-                                    Text(mode.label).tag(mode)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                        }
-                        .padding(14)
+                    NavigationLink(value: OSMPreferencesPage.overview) { preferencesSummary }
+                    .buttonStyle(.plain)
 
-                        Divider().overlay(OSMTheme.hairline)
-
-                        Toggle(isOn: Binding(
-                            get: { appState.pureBlackMode },
-                            set: { appState.pureBlackMode = $0 }
-                        )) {
-                            Label("OLED 纯黑背景", systemImage: "moon.stars.fill")
-                                .foregroundStyle(OSMTheme.textPrimary)
-                        }
-                        .padding(14)
+                    Toggle(isOn: Binding(
+                        get: { appState.pureBlackMode },
+                        set: { appState.pureBlackMode = $0 }
+                    )) {
+                        Label("OLED 纯黑背景（仅本机）", systemImage: "moon.stars.fill")
+                            .foregroundStyle(OSMTheme.textPrimary)
                     }
+                    .padding(14)
+                    .osmGlassCard(cornerRadius: 18)
+
+                    Toggle(isOn: Binding(
+                        get: { appState.ingestMonitor.isEnabled },
+                        set: { appState.ingestMonitor.setEnabled($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("我的订阅与追更入库提醒", systemImage: "bell.badge.fill")
+                                .foregroundStyle(OSMTheme.textPrimary)
+                            Text("当前账号在本机使用 App 或回到 App 时提醒")
+                                .font(.caption)
+                                .foregroundStyle(OSMTheme.textSecondary)
+                        }
+                    }
+                    .padding(14)
                     .osmGlassCard(cornerRadius: 18)
                 }
 
@@ -122,8 +119,57 @@ struct ManageAndProfileView: View {
             .padding(.bottom, 108)
         }
         .navigationTitle(appState.isAdmin ? "管理与我的" : "我的")
-        .refreshable { await loadAdminTelemetry() }
+        .osmPreferencesDestinations()
+        .refreshable {
+            async let preferences: Void = appState.refreshPreferences()
+            async let telemetry: Void = loadAdminTelemetry()
+            _ = await (preferences, telemetry)
+        }
         .task { await loadAdminTelemetry() }
+        .task { await appState.refreshPreferences() }
+    }
+
+    private var preferencesSummary: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let preferences = appState.preferences {
+                    summaryLine("音轨", OSMTrackPreference.audio.summary(
+                        personal: preferences.playback.audioPriority,
+                        global: preferences.playback.globalAudioPriority
+                    ))
+                    summaryLine("字幕", OSMTrackPreference.subtitle.summary(
+                        personal: preferences.playback.subtitlePriority,
+                        global: preferences.playback.globalSubtitlePriority
+                    ))
+                    summaryLine("片头片尾", preferences.skipMode.label)
+                } else {
+                    Text(appState.preferencesError.map { "读取失败：\($0)" } ?? "正在读取…")
+                        .font(.subheadline)
+                        .foregroundStyle(OSMTheme.textSecondary)
+                }
+                Text(appState.preferencesLocked ? "已锁定在本机，不跟随账号变化" : "保存在服务器，网页和其他设备共用")
+                    .font(.caption)
+                    .foregroundStyle(OSMTheme.textSecondary)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(OSMTheme.textSecondary)
+        }
+        .padding(14)
+        .contentShape(Rectangle())
+        .osmGlassCard(cornerRadius: 18)
+    }
+
+    private func summaryLine(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title)
+                .foregroundStyle(OSMTheme.textSecondary)
+            Text(value)
+                .foregroundStyle(OSMTheme.textPrimary)
+                .lineLimit(2)
+        }
+        .font(.subheadline)
     }
 
     private var identityCard: some View {

@@ -13,8 +13,15 @@ struct GlobalSearchSheet: View {
     @State private var errorMessage: String?
     @State private var searchTask: Task<Void, Never>?
     @State private var searchRequestID: UInt64 = 0
+    /// What TMDb knows, for accounts that may search it.
+    @State private var discovery = OSMDiscoverySearch()
+    @State private var isDiscovering = false
+    @State private var discoveryError: String?
+    @State private var discoveryTask: Task<Void, Never>?
 
-    private let columns = [GridItem(.adaptive(minimum: 112, maximum: 170), spacing: 13)]
+    private var columns: [GridItem] {
+        [GridItem(.adaptive(minimum: appState.posterWidth(112), maximum: appState.posterWidth(170)), spacing: 13)]
+    }
 
     var body: some View {
         NavigationStack {
@@ -56,6 +63,20 @@ struct GlobalSearchSheet: View {
                         } else if isSearching && results.isEmpty {
                             ProgressView().tint(appState.accentColor)
                                 .frame(maxWidth: .infinity, minHeight: 200)
+                        } else if appState.hasDiscoveryAccess {
+                            sectionTitle("媒体库")
+                            if let errorMessage {
+                                OSMDiscoveryErrorRow(message: errorMessage) { search(query, delay: .zero) }
+                                    .padding(.horizontal, 18)
+                            } else if results.isEmpty {
+                                Text("媒体库中没有匹配的内容")
+                                    .font(.subheadline)
+                                    .foregroundStyle(OSMTheme.textSecondary)
+                                    .padding(.horizontal, 18)
+                            } else {
+                                libraryGrid
+                            }
+                            discoverySection
                         } else if let errorMessage {
                             ContentUnavailableView {
                                 Label("搜索失败", systemImage: "wifi.exclamationmark")
@@ -74,36 +95,7 @@ struct GlobalSearchSheet: View {
                             )
                             .padding(.top, 48)
                         } else {
-                            LazyVGrid(columns: columns, spacing: 16) {
-                                ForEach(results.map(appState.displayed)) { item in
-                                    if item.type == "Audio" {
-                                        Button {
-                                            recordHistory()
-                                            appState.play(item: item)
-                                            dismiss()
-                                        } label: {
-                                            OSMPosterCard(
-                                                item: item,
-                                                imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
-                                                accent: appState.accentColor
-                                            )
-                                        }
-                                        .buttonStyle(.plain)
-                                        .osmItemMenu(item)
-                                    } else {
-                                        NavigationLink(value: item) {
-                                            OSMPosterCard(
-                                                item: item,
-                                                imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
-                                                accent: appState.accentColor
-                                            )
-                                        }
-                                        .buttonStyle(.plain)
-                                        .osmItemMenu(item)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 18)
+                            libraryGrid
                         }
                     }
                     .padding(.vertical, 16)
@@ -119,6 +111,9 @@ struct GlobalSearchSheet: View {
             .onUserDataChange { change in
                 results = results.map { $0.applying(change) }
             }
+            .onChange(of: appState.deletedItemId) { _, deleted in
+                results.removeAll { $0.id == deleted }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
@@ -128,24 +123,101 @@ struct GlobalSearchSheet: View {
                 MediaDetailView(itemId: item.id, initialItem: item)
                     .onAppear { recordHistory() }
             }
+            .osmDiscoveryDestinations()
             .task {
                 history = await appState.preferencesStore.searchHistory(scope: appState.preferenceScope)
             }
         }
         .osmActionNotice()
+        .osmMaintenanceAlerts(inSearch: true)
         .osmPlayerCover(inSearch: true)
         .onChange(of: appState.videoPlayback?.id) { _, playbackID in
             if playbackID != nil { recordHistory() }
         }
         .onDisappear {
             searchTask?.cancel()
+            discoveryTask?.cancel()
         }
+    }
+
+    private var libraryGrid: some View {
+        LazyVGrid(columns: columns, spacing: 16) {
+            ForEach(results.map(appState.displayed)) { item in
+                if item.type == "Audio" {
+                    Button {
+                        recordHistory()
+                        appState.play(item: item)
+                        dismiss()
+                    } label: {
+                        OSMPosterCard(
+                            item: item,
+                            imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                            accent: appState.accentColor
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .osmItemMenu(item)
+                } else {
+                    NavigationLink(value: item) {
+                        OSMPosterCard(
+                            item: item,
+                            imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                            accent: appState.accentColor
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .osmItemMenu(item)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.headline.weight(.bold))
+            .foregroundStyle(OSMTheme.textPrimary)
+            .padding(.horizontal, 18)
+    }
+
+    /// Titles that are not among the results from the library.
+    @ViewBuilder
+    private var discoverySection: some View {
+        let known = Set(results.map(\.id))
+        let items = discovery.items.filter { item in item.state.mediaItemId.map { !known.contains($0) } ?? true }
+        sectionTitle("探索")
+        VStack(alignment: .leading, spacing: 16) {
+            LazyVGrid(columns: columns, spacing: 16) {
+                ForEach(items) { item in
+                    OSMDiscoveryCard(item: item)
+                        .simultaneousGesture(TapGesture().onEnded { recordHistory() })
+                }
+            }
+            if let error = discoveryError ?? discovery.error {
+                OSMDiscoveryErrorRow(message: error) { await discoverMore() }
+            } else if isDiscovering || discovery.hasMore {
+                ProgressView().tint(appState.accentColor)
+                    .frame(maxWidth: .infinity, minHeight: 80)
+                    .osmOnVisible(id: OSMDiscoveryItem.Kind.allCases.map(discovery.nextPage)) {
+                        if !isDiscovering { await discoverMore() }
+                    }
+            } else if items.isEmpty {
+                Text("没有其他结果")
+                    .font(.subheadline)
+                    .foregroundStyle(OSMTheme.textSecondary)
+            }
+        }
+        .padding(.horizontal, 18)
     }
 
     private func search(_ text: String, delay: Duration) {
         searchTask?.cancel()
         searchRequestID &+= 1
         errorMessage = nil
+        discoveryTask?.cancel()
+        discovery = OSMDiscoverySearch()
+        discoveryError = nil
+        isDiscovering = false
         let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else {
             results = []
@@ -160,6 +232,33 @@ struct GlobalSearchSheet: View {
             guard !Task.isCancelled else { return }
             await performSearch(term, reqID: reqID)
         }
+        guard appState.hasDiscoveryAccess else { return }
+        isDiscovering = true
+        discoveryTask = Task {
+            // Every search asks TMDb, so wait until the typing has stopped.
+            try? await Task.sleep(for: delay * 3)
+            guard !Task.isCancelled else { return }
+            await discoverMore()
+        }
+    }
+
+    private func discoverMore() async {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let api = appState.api, !term.isEmpty else { return }
+        let reqID = searchRequestID
+        isDiscovering = true
+        do {
+            let found = try await api.searchDiscovery(term, continuing: discovery)
+            guard searchRequestID == reqID else { return }
+            appState.didLoad(Array(found.items.dropFirst(discovery.items.count)))
+            discovery = found
+            discoveryError = nil
+        } catch {
+            guard searchRequestID == reqID else { return }
+            // Cancelled by scrolling away, it starts again on the way back.
+            if !Task.isCancelled { discoveryError = error.localizedDescription }
+        }
+        isDiscovering = false
     }
 
     private func performSearch(_ term: String, reqID: UInt64) async {
@@ -200,43 +299,16 @@ struct DiscoverHubView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("影视探索与全网搜片", systemImage: "safari.fill")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(OSMTheme.textPrimary)
-                    Text("一键发现 TMDb / 豆瓣热门片单，支持 PT 实时流式搜种、共享池、Re0、频道资源与 115 分享导入。")
-                        .font(.subheadline)
-                        .foregroundStyle(OSMTheme.textSecondary)
-
-                    Button {
-                        appState.activeWebBridge = OSMWebBridgeDestination(title: "影视探索", path: "/web/#/discover")
-                    } label: {
-                        Label("打开完整影视探索工作台", systemImage: "arrow.up.right.square.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.black)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .background(appState.accentColor, in: Capsule())
-                    }
-                    .padding(.top, 4)
-                }
-                .padding(18)
-                .osmGlassCard(cornerRadius: 22)
-
-                if appState.isAdmin {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("资源快捷入口")
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(OSMTheme.textPrimary)
-
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                            quickActionCard(title: "PT 资源中心", icon: "antenna.radiowaves.left.and.right", tint: appState.accentColor, path: "/resources/pt")
-                            quickActionCard(title: "共享池", icon: "cloud.fill", tint: OSMTheme.sky, path: "/resources/shared-pool")
-                            quickActionCard(title: "分享导入", icon: "link.badge.plus", tint: OSMTheme.amber, path: "/resources/share-import")
-                            quickActionCard(title: "频道订阅", icon: "paperplane.fill", tint: OSMTheme.emerald, path: "/resources/channels")
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 16) {
+                if appState.isAdmin { shortcuts }
+                if appState.hasDiscoveryAccess {
+                    OSMDiscoveryBrowser()
+                } else {
+                    ContentUnavailableView(
+                        "暂时不能探索",
+                        systemImage: "safari",
+                        description: Text("影视探索需要服务器有 Plus / Pro 授权，并且你的账号有访问权限")
+                    )
                 }
             }
             .padding(.horizontal, 18)
@@ -244,23 +316,34 @@ struct DiscoverHubView: View {
             .padding(.bottom, 108)
         }
         .navigationTitle("探索")
+        .osmDiscoveryDestinations()
     }
 
-    private func quickActionCard(title: String, icon: String, tint: Color, path: String) -> some View {
-        Button {
-            appState.activeWebBridge = OSMWebBridgeDestination(title: title, path: path)
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                Image(systemName: icon)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(tint)
-                Text(title)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(OSMTheme.textPrimary)
+    /// Pages of the web app for administrators.
+    private var shortcuts: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                shortcut("PT 资源中心", icon: "antenna.radiowaves.left.and.right", tint: appState.accentColor, path: "/resources/pt")
+                shortcut("共享池", icon: "cloud.fill", tint: OSMTheme.sky, path: "/resources/shared-pool")
+                shortcut("分享导入", icon: "link.badge.plus", tint: OSMTheme.amber, path: "/resources/share-import")
+                shortcut("频道订阅", icon: "paperplane.fill", tint: OSMTheme.emerald, path: "/resources/channels")
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .osmGlassCard(cornerRadius: 18)
+        }
+        .scrollClipDisabled()
+    }
+
+    private func shortcut(_ label: String, icon: String, tint: Color, path: String) -> some View {
+        Button {
+            appState.activeWebBridge = OSMWebBridgeDestination(title: label, path: path)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon).foregroundStyle(tint)
+                Text(label).foregroundStyle(OSMTheme.textPrimary)
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .osmGlassCard(cornerRadius: 16)
         }
         .buttonStyle(.plain)
     }

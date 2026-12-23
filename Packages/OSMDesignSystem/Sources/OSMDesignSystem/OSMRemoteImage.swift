@@ -31,6 +31,13 @@ public enum OSMImagePipeline {
         try? await pipeline.image(for: request(for: url))
     }
 
+    /// Loads a picture that is shown once and then not again for long, so it does not stay in memory.
+    public static func image(for url: URL, maxPixelSize: CGFloat) async -> PlatformImage? {
+        var request = request(for: url, thumbnail: .init(maxPixelSize: Float(maxPixelSize)))
+        request.options.insert(.disableMemoryCache)
+        return try? await pipeline.image(for: request)
+    }
+
     /// Downloads images of upcoming list items to the disk cache at low priority.
     public static func prefetch(_ urls: [URL?]) {
         prefetcher.startPrefetching(with: urls.compactMap { $0.map { request(for: $0) } })

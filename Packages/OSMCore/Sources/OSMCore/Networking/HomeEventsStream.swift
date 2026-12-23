@@ -70,8 +70,16 @@ public struct OSMHomeEventsStream: Sendable {
 
                         var currentEvent = ""
                         var currentData = ""
-                        for try await line in bytes.lines {
+                        // Not `bytes.lines`: that leaves out the empty lines which end an event.
+                        var lineBytes: [UInt8] = []
+                        for try await byte in bytes {
                             if Task.isCancelled { break }
+                            guard byte == UInt8(ascii: "\n") else {
+                                if byte != UInt8(ascii: "\r") { lineBytes.append(byte) }
+                                continue
+                            }
+                            let line = String(decoding: lineBytes, as: UTF8.self)
+                            lineBytes.removeAll()
                             if line.hasPrefix("event:") {
                                 currentEvent = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
                             } else if line.hasPrefix("data:") {

@@ -32,6 +32,12 @@ public struct OSMMusicGroup: Sendable, Codable, Equatable, Hashable, Identifiabl
     public let imageTags: [String: String]?
     public let primaryImageTag: String?
     public let parentKey: String?
+    // Playlists only
+    public let isOwner: Bool
+    /// Whose playlist it is.
+    public let ownerName: String?
+    /// Whether it has the song that was asked about.
+    public let included: Bool?
 
     public var id: String { "\(kind):\(key)" }
 
@@ -67,6 +73,9 @@ public struct OSMMusicGroup: Sendable, Codable, Equatable, Hashable, Identifiabl
         case imageTags = "ImageTags"
         case primaryImageTag = "PrimaryImageTag"
         case parentKey = "ParentKey"
+        case isOwner = "IsOwner"
+        case ownerName = "OwnerName"
+        case included = "Included"
     }
 
     public init(from decoder: Decoder) throws {
@@ -90,6 +99,9 @@ public struct OSMMusicGroup: Sendable, Codable, Equatable, Hashable, Identifiabl
         imageTags = try c.decodeIfPresent([String: String].self, forKey: .imageTags)
         primaryImageTag = try c.decodeIfPresent(String.self, forKey: .primaryImageTag)
         parentKey = try c.decodeIfPresent(String.self, forKey: .parentKey)
+        isOwner = try c.decodeIfPresent(Bool.self, forKey: .isOwner) ?? false
+        ownerName = try c.decodeIfPresent(String.self, forKey: .ownerName)
+        included = try c.decodeIfPresent(Bool.self, forKey: .included)
     }
 }
 

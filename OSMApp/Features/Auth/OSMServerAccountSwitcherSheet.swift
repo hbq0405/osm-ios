@@ -11,6 +11,7 @@ struct OSMServerAccountSwitcherSheet: View {
     @State private var switchingAccountId: String?
     @State private var errorMessage: String?
     @State private var reauthAccount: OSMSavedAccount?
+    @State private var editedServer: OSMSavedServer?
 
     private var servers: [OSMSavedServer] {
         appState.savedServers
@@ -163,13 +164,24 @@ struct OSMServerAccountSwitcherSheet: View {
                                     .lineLimit(1)
                             }
                             Spacer()
+                            Button {
+                                editedServer = server
+                            } label: {
+                                Label("编辑", systemImage: "pencil")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(appState.accentColor)
+                            .textCase(nil)
                             if !isCurrentServer {
                                 Button(role: .destructive) {
                                     Task { await appState.removeSavedServer(server) }
                                 } label: {
                                     Image(systemName: "trash")
-                                        .font(.caption2)
+                                        .font(.caption)
+                                        .padding(.leading, 14)
                                 }
+                                .accessibilityLabel("删除服务器")
                                 .buttonStyle(.plain)
                                 .foregroundStyle(OSMTheme.textSecondary)
                             }
@@ -192,6 +204,7 @@ struct OSMServerAccountSwitcherSheet: View {
                     }
                 }
             }
+            .sheet(item: $editedServer) { OSMServerEditSheet(server: $0) }
             .navigationTitle("切换服务器与账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -215,6 +228,99 @@ struct OSMServerAccountSwitcherSheet: View {
                 reauthAccount = account
             }
             errorMessage = apiError.localizedDescription
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct OSMServerEditSheet: View {
+    @Environment(OSMAppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+
+    let server: OSMSavedServer
+    @State private var name: String
+    @State private var address: OSMServerAddress
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    init(server: OSMSavedServer) {
+        self.server = server
+        _name = State(initialValue: server.serverName)
+        _address = State(initialValue: OSMServerAddress(url: server.serverEntry))
+    }
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// The saved spelling as long as the address has not been touched, so that a new name alone needs no connection.
+    private var entry: String {
+        address == OSMServerAddress(url: server.serverEntry) ? server.serverEntry : address.url
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    OSMFormRow(label: "名称") {
+                        TextField("Name (必填)", text: $name)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .foregroundStyle(OSMTheme.textPrimary)
+                    }
+                    .osmGlassCard(cornerRadius: 16)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("服务器地址")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(OSMTheme.textSecondary)
+                            .padding(.leading, 4)
+                        OSMServerAddressFields(address: $address)
+                    }
+
+                    if let errorMessage {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(OSMTheme.crimson)
+                            .padding(.horizontal, 4)
+                    }
+
+                    Text("换地址后账号保持登录，新地址必须是同一台服务器。也可直接在「主机」中粘贴完整网址自动拆分。")
+                        .font(.caption2)
+                        .foregroundStyle(OSMTheme.textSecondary)
+                        .padding(.horizontal, 4)
+                }
+                .frame(maxWidth: 460)
+                .padding(18)
+                .frame(maxWidth: .infinity)
+            }
+            .disabled(isSaving)
+            .navigationTitle("编辑服务器")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isSaving)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                        .disabled(isSaving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Button("保存") { Task { await save() } }
+                            .disabled(trimmedName.isEmpty || entry.isEmpty || (trimmedName == server.serverName && entry == server.serverEntry))
+                    }
+                }
+            }
+        }
+    }
+
+    private func save() async {
+        errorMessage = nil
+        address.splitFullURLIfNeeded()
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            try await appState.updateServer(server, entry: entry, name: trimmedName)
+            dismiss()
         } catch {
             errorMessage = error.localizedDescription
         }

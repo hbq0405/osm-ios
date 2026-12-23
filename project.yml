@@ -1,6 +1,8 @@
 name: OSM
 options:
   bundleIdPrefix: com.onestopmedia
+  # System buttons such as "Edit" and "Delete" come in this language.
+  developmentLanguage: zh-Hans
   deploymentTarget:
     iOS: "17.4"
   # swift-ass-renderer 1.3.3 requires Swift 6.2 tools (Xcode 26.0+), independent of the iOS 17.4 runtime floor.
@@ -14,6 +16,8 @@ packages:
     path: Packages/OSMDesignSystem
   OSMPlayer:
     path: Packages/OSMPlayer
+  OSMPhotoAI:
+    path: Packages/OSMPhotoAI
 
 targets:
   OSM:
@@ -26,11 +30,12 @@ targets:
       - package: OSMCore
       - package: OSMDesignSystem
       - package: OSMPlayer
+      - package: OSMPhotoAI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.onestopmedia.osm.ios
         PRODUCT_NAME: OSM
-        MARKETING_VERSION: "0.2.0"
+        MARKETING_VERSION: "0.3.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -42,6 +47,7 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "OSM 需要访问本地网络以发现并连接局域网内的媒体服务器。"
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "用于把修复后的照片存到系统相册。"
         INFOPLIST_KEY_UIViewControllerBasedStatusBarAppearance: YES
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
     info:
@@ -54,6 +60,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSLocalNetworkUsageDescription: "OSM 需要访问本地网络以发现并连接局域网内的媒体服务器。"
+        NSPhotoLibraryAddUsageDescription: "用于把修复后的照片存到系统相册。"
         UIRequiresFullScreen: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

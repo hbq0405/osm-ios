@@ -69,6 +69,7 @@ struct LibraryGroupView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .osmLibraryMenu(child)
                         }
                     }
                     .padding(.horizontal, 18)
@@ -100,19 +101,16 @@ struct LibraryGroupView: View {
         ) {
             children = page.items
             hasLoaded = true
-            await loadPhotoLibraryCounts(for: page.items, api: api)
+            isLoading = false
+            if let counts = await photoLibraryCounts(for: page.items, api: api) { photoCounts = counts }
         }
     }
+}
 
-    private func loadPhotoLibraryCounts(for libs: [OSMMediaItem], api: OSMAPIClient) async {
-        for lib in libs where lib.collectionType?.lowercased() == "photos" {
-            if let numId = OSMAPIClient.numericLibraryId(from: lib.id),
-               let page = try? await api.fetchPhotos(libraryId: numId, start: 0, limit: 1),
-               page.total > 0 {
-                photoCounts[lib.id] = page.total
-            }
-        }
-    }
+/// `nil` when there are no photo libraries, or their counts could not be read.
+private func photoLibraryCounts(for libraries: [OSMMediaItem], api: OSMAPIClient) async -> [String: Int]? {
+    guard libraries.contains(where: { $0.collectionType?.lowercased() == "photos" }) else { return nil }
+    return try? await api.fetchPhotoLibraryCounts()
 }
 
 struct LibraryOverviewView: View {
@@ -120,15 +118,21 @@ struct LibraryOverviewView: View {
     @State private var libraries: [OSMMediaItem] = []
     @State private var photoCounts: [String: Int] = [:]
     @State private var favorites: [OSMMediaItem] = []
-    @State private var isLoading = true
-    @State private var hasLoaded = false
+    @State private var librariesError: String?
+    @State private var favoritesError: String?
+    @State private var hasLoadedLibraries = false
+    @State private var librariesRequestID = 0
+    @State private var favoritesRequestID = 0
 
     private let gridColumns = [GridItem(.adaptive(minimum: 155, maximum: 260), spacing: 14)]
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                if isLoading && libraries.isEmpty {
+                if let librariesError, libraries.isEmpty {
+                    HomeSectionFailure(message: librariesError) { await loadLibraries() }
+                        .frame(maxWidth: .infinity, minHeight: 160)
+                } else if !hasLoadedLibraries {
                     ProgressView().tint(appState.accentColor)
                         .frame(maxWidth: .infinity, minHeight: 160)
                 } else {
@@ -145,17 +149,21 @@ struct LibraryOverviewView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .osmLibraryMenu(lib)
                         }
                     }
                     .padding(.horizontal, 18)
                 }
 
-                if !favorites.isEmpty {
+                if let favoritesError, favorites.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("我的收藏")
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(OSMTheme.textPrimary)
-                            .padding(.horizontal, 18)
+                        favoritesTitle()
+                        HomeSectionFailure(message: favoritesError) { await loadFavorites() }
+                            .frame(maxWidth: .infinity)
+                    }
+                } else if !favorites.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        favoritesTitle(showsAll: true)
 
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(spacing: 13) {
@@ -169,7 +177,7 @@ struct LibraryOverviewView: View {
                                                 imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
                                                 accent: appState.accentColor
                                             )
-                                            .frame(width: 124)
+                                            .frame(width: appState.posterWidth(124))
                                         }
                                         .buttonStyle(.plain)
                                         .osmItemMenu(item)
@@ -180,7 +188,7 @@ struct LibraryOverviewView: View {
                                                 imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
                                                 accent: appState.accentColor
                                             )
-                                            .frame(width: 124)
+                                            .frame(width: appState.posterWidth(124))
                                         }
                                         .buttonStyle(.plain)
                                         .osmItemMenu(item)
@@ -197,15 +205,17 @@ struct LibraryOverviewView: View {
         }
         .background(Color.clear)
         .navigationTitle("媒体库")
+        .osmLibraryPageDestination()
         .navigationDestination(for: LibraryNavTarget.self) { target in
             LibraryDestinationView(library: target.library)
         }
         .navigationDestination(for: OSMMediaItem.self) { item in
             MediaDetailView(itemId: item.id, initialItem: item)
         }
-        .refreshable { await load() }
+        // In tasks of their own: opening a library while the favorites are still loading would cancel this one.
+        .refreshable { await Task { await load() }.value }
         .task {
-            if !hasLoaded { await load() }
+            if !hasLoadedLibraries { Task { await load() } }
         }
         .onChange(of: appState.homeRefreshRevision) { _, _ in
             Task { await load() }
@@ -215,26 +225,60 @@ struct LibraryOverviewView: View {
         }
     }
 
-    private func load() async {
-        guard let api = appState.api else { return }
-        isLoading = true
-        defer { isLoading = false }
-        async let libs = api.fetchLibraryViews()
-        async let favs = api.fetchFavoriteItems(limit: 20)
-        let loadedLibraries = try? await libs
-        let loadedFavorites = (try? await favs)?.items
-        // Keep what is on screen when a background refresh fails.
-        if let loadedLibraries {
-            libraries = loadedLibraries
-            hasLoaded = true
-        }
-        if let loadedFavorites { favorites = loadedFavorites }
-        for lib in libraries where lib.collectionType?.lowercased() == "photos" {
-            if let numId = OSMAPIClient.numericLibraryId(from: lib.id),
-               let page = try? await api.fetchPhotos(libraryId: numId, start: 0, limit: 1),
-               page.total > 0 {
-                photoCounts[lib.id] = page.total
+    private func favoritesTitle(showsAll: Bool = false) -> some View {
+        HStack {
+            Text("我的收藏")
+                .font(.title3.weight(.bold))
+                .foregroundStyle(OSMTheme.textPrimary)
+            Spacer()
+            if showsAll {
+                NavigationLink("查看全部", value: OSMLibraryPage.favorites)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appState.accentColor)
             }
+        }
+        .padding(.horizontal, 18)
+    }
+
+    /// Libraries and favorites load by themselves: neither holds up the other.
+    private func load() async {
+        async let libraries: Void = loadLibraries()
+        async let favorites: Void = loadFavorites()
+        _ = await (libraries, favorites)
+    }
+
+    // Both keep what is on screen when a refresh fails, and only the newest request counts.
+    private func loadLibraries() async {
+        guard let api = appState.api else { return }
+        librariesRequestID += 1
+        let requestID = librariesRequestID
+        do {
+            let loaded = try await api.fetchLibraryViews()
+            guard requestID == librariesRequestID else { return }
+            libraries = loaded
+            librariesError = nil
+            hasLoadedLibraries = true
+        } catch {
+            guard requestID == librariesRequestID, !Task.isCancelled else { return }
+            librariesError = error.localizedDescription
+        }
+        let counts = await photoLibraryCounts(for: libraries, api: api)
+        guard requestID == librariesRequestID, let counts else { return }
+        photoCounts = counts
+    }
+
+    private func loadFavorites() async {
+        guard let api = appState.api else { return }
+        favoritesRequestID += 1
+        let requestID = favoritesRequestID
+        do {
+            let loaded = try await api.fetchFavoriteItems(limit: 20)
+            guard requestID == favoritesRequestID else { return }
+            favorites = loaded.items
+            favoritesError = nil
+        } catch {
+            guard requestID == favoritesRequestID, !Task.isCancelled else { return }
+            favoritesError = error.localizedDescription
         }
     }
 }
@@ -255,22 +299,42 @@ struct LibraryItemsView: View {
     @State private var errorMessage: String?
     @State private var hasMore = true
     @State private var loadTask: Task<Void, Never>?
+    @State private var refreshTask: Task<Void, Never>?
     @State private var activeRequestID: UInt64 = 0
 
-    private let columns = [GridItem(.adaptive(minimum: 112, maximum: 170), spacing: 13)]
+    private static let pageSize = 42
+
+    private var columns: [GridItem] {
+        [GridItem(.adaptive(minimum: appState.posterWidth(112), maximum: appState.posterWidth(170)), spacing: 13)]
+    }
 
     private var collectionType: String { library.collectionType?.lowercased() ?? "" }
+
+    /// Only libraries made of folders have these pages, not ranking lists and the like.
+    private var pages: [(label: String, icon: String, page: OSMLibraryPage)] {
+        guard library.sourceType?.lowercased() == "path" else { return [] }
+        var pages = [("文件夹", "folder", OSMLibraryPage.folder(library: library, folder: nil))]
+        // Collections are made of movies.
+        if collectionType != "tvshows" { pages.append(("合集", "rectangle.stack", .collections(library: library))) }
+        return pages
+    }
 
     /// The server lists collections as they are: it ignores genres, tags and years there.
     private var supportsFacets: Bool { collectionType != "boxsets" }
 
     private var sortOptions: [(id: String, label: String)] {
         var options = [
-            ("DateCreated", "最新入库"),
+            ("DateCreated", "最新入库")
+        ]
+        // When the newest episode came in, not the series itself.
+        if collectionType == "tvshows" { options.append(("DateLastContentAdded", "最近更新")) }
+        options += [
             ("SortName", "名称"),
             ("PremiereDate", "上映日期"),
             ("DoubanRating", "豆瓣评分"),
-            ("TmdbRating", "TMDb 评分")
+            ("TmdbRating", "TMDb 评分"),
+            ("IMDbRating", "IMDb 评分"),
+            ("CriticRating", "烂番茄评分")
         ]
         // The server keeps both for single videos only: a series has no running time, and playing an
         // episode does not mark its series. Ranking lists are sorted before the play dates are filled in.
@@ -333,6 +397,16 @@ struct LibraryItemsView: View {
                             }
                         }
 
+                        ForEach(pages, id: \.label) { page in
+                            NavigationLink(value: page.page) {
+                                Label(page.label, systemImage: page.icon)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .osmGlassPill()
+                            }
+                        }
+
                         if filter.activeCount > 0 {
                             Button {
                                 apply(OSMLibraryFilter())
@@ -388,7 +462,8 @@ struct LibraryItemsView: View {
                         }
                         .osmItemMenu(item)
                         .onAppear {
-                            if item.id == items.last?.id, hasMore, !isLoading {
+                            // Half a page ahead, so that scrolling does not have to wait for it. After a failure only on request.
+                            if hasMore, !isLoading, errorMessage == nil, items.suffix(Self.pageSize / 2).contains(where: { $0.id == item.id }) {
                                 triggerReload(reset: false)
                             }
                         }
@@ -402,6 +477,11 @@ struct LibraryItemsView: View {
                         .padding(.vertical, 20)
                 } else if items.isEmpty {
                     emptyState
+                } else if errorMessage != nil {
+                    Button("加载失败，点按重试") { triggerReload(reset: false) }
+                        .font(.footnote.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
                 }
             }
             .padding(.top, 8)
@@ -409,6 +489,7 @@ struct LibraryItemsView: View {
         }
         .navigationTitle(library.name)
         .navigationSubtitleCompat(totalCount > 0 ? "\(totalCount) 项" : nil)
+        .osmLibraryPageDestination()
         .navigationDestination(for: OSMMediaItem.self) { item in
             MediaDetailView(itemId: item.id, initialItem: item)
         }
@@ -429,7 +510,7 @@ struct LibraryItemsView: View {
             .presentationDetents([.medium, .large])
         }
         .refreshable {
-            triggerReload(reset: true)
+            triggerReload(reset: true, keepsItems: true)
             await loadTask?.value
         }
         .task {
@@ -441,10 +522,9 @@ struct LibraryItemsView: View {
             filter = await appState.preferencesStore.libraryFilter(for: library.id, scope: appState.preferenceScope)
             triggerReload(reset: true)
         }
-        .onChange(of: appState.userStateRevision) { _, _ in
-            Task { await refreshLoadedItems() }
-        }
+        .onChange(of: appState.unknownStateRevision) { _, _ in scheduleRefresh() }
         .onUserDataChange { change in
+            if change.needsReload(of: items, sortBy: sortBy, filter: filter) { scheduleRefresh() }
             items = items.map { $0.applying(change) }
         }
     }
@@ -494,17 +574,26 @@ struct LibraryItemsView: View {
         triggerReload(reset: true)
     }
 
-    private func triggerReload(reset: Bool) {
+    private func triggerReload(reset: Bool, keepsItems: Bool = false) {
         if reset {
             loadTask?.cancel()
             loadTask = Task {
-                await reload(reset: true)
+                await reload(reset: true, keepsItems: keepsItems)
             }
         } else {
             guard !isLoading else { return }
             loadTask = Task {
                 await reload(reset: false)
             }
+        }
+    }
+
+    /// One request for several changes in a row.
+    private func scheduleRefresh() {
+        refreshTask?.cancel()
+        refreshTask = Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            if !Task.isCancelled { await refreshLoadedItems() }
         }
     }
 
@@ -520,14 +609,15 @@ struct LibraryItemsView: View {
             filter: request.2,
             startIndex: 0,
             limit: items.count
-        ) else { return }
+        ), !Task.isCancelled else { return }
         guard !items.isEmpty, request == (sortBy, sortOrder, filter), appState.sessionID == sessionID else { return }
         items = items.refreshed(with: page.items, reachedEnd: page.items.count >= page.totalRecordCount)
         totalCount = page.totalRecordCount
         hasMore = items.count < page.totalRecordCount
     }
 
-    private func reload(reset: Bool) async {
+    /// `keepsItems` is for refreshing the same list: what is on screen stays until newer data has arrived.
+    private func reload(reset: Bool, keepsItems: Bool = false) async {
         guard let api = appState.api else { return }
         if !reset && isLoading { return }
 
@@ -538,7 +628,7 @@ struct LibraryItemsView: View {
         let reqFilter = filter
         let sessionID = appState.sessionID
 
-        if reset {
+        if reset, !keepsItems {
             items = []
             totalCount = 0
             hasMore = true
@@ -561,7 +651,7 @@ struct LibraryItemsView: View {
                 sortOrder: reqSortOrder,
                 filter: reqFilter,
                 startIndex: start,
-                limit: 42
+                limit: Self.pageSize
             )
             guard activeRequestID == reqID, !Task.isCancelled, appState.sessionID == sessionID else { return }
             if reset {
@@ -576,7 +666,11 @@ struct LibraryItemsView: View {
             OSMImagePipeline.prefetch(page.items.map { appState.imageURL(for: $0, type: "Primary", maxWidth: 360) })
         } catch {
             guard activeRequestID == reqID, !Task.isCancelled else { return }
-            errorMessage = error.localizedDescription
+            if reset, !items.isEmpty {
+                appState.actionNotice = "刷新失败，仍显示之前的内容：\(error.localizedDescription)"
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

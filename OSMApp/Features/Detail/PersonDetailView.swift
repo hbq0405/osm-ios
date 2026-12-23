@@ -46,7 +46,9 @@ struct PersonDetailView: View {
 
     private static let titleTypes = "Movie,Series,Video"
     private static let pageSize = 42
-    private let columns = [GridItem(.adaptive(minimum: 112, maximum: 170), spacing: 13)]
+    private var columns: [GridItem] {
+        [GridItem(.adaptive(minimum: appState.posterWidth(112), maximum: appState.posterWidth(170)), spacing: 13)]
+    }
 
     var body: some View {
         ScrollView {

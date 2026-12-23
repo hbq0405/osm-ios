@@ -181,6 +181,31 @@ public struct OSMPlaybackReportPayload: Sendable, Codable {
     }
 }
 
+/// The end of a playback the server could not be told, e.g. without a network.
+public struct OSMUnsentStop: Sendable, Codable {
+    public let payload: OSMPlaybackReportPayload
+    public let date: Date
+
+    public init(payload: OSMPlaybackReportPayload, date: Date = Date()) {
+        self.payload = payload
+        self.date = date
+    }
+
+    /// Where to go on in the meantime.
+    public var resumeSeconds: TimeInterval {
+        payload.playedToCompletion == true ? 0 : TimeInterval(payload.positionTicks) / 10_000_000
+    }
+
+    /// Whether the item has been played since, on another device. The clocks of the two may differ a little.
+    func isOutdated(lastPlayed: String?) -> Bool {
+        guard let lastPlayed else { return false }
+        // The server writes up to nanoseconds, which the parser does not take.
+        let text = lastPlayed.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
+        guard let played = ISO8601DateFormatter().date(from: text) else { return false }
+        return played.timeIntervalSince(date) > 120
+    }
+}
+
 // MARK: - OSM Chapter / Intro / Commercial / Preview Skip Layout (ported from playback.js)
 
 public enum OSMSkipSegmentKind: String, Sendable, Equatable {

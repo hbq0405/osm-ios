@@ -1,8 +1,10 @@
 import AetherEngine
+import AVFoundation
 import Combine
 import CoreGraphics
 import Foundation
 import OSMCore
+import VideoToolbox
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -18,6 +20,8 @@ import UIKit
 @MainActor
 public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     static let externalSubtitleTrackIDBase = AetherEngine.externalSubtitleTrackIDBase
+    /// Ids the engine gives to the subtitles of an HLS stream, which the system draws.
+    private static let streamSubtitleTrackIDs = 200_000..<300_000
 
     public let engine: AetherEngine
 
@@ -29,6 +33,7 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     public var onASSScriptChange: ((OSMASSScript?) -> Void)?
     public var onVideoSizeChange: ((CGSize) -> Void)?
     public var onAirPlayPictureChange: ((OSMAirPlayPicture) -> Void)?
+    public var onDiscChange: ((OSMDisc) -> Void)?
     public var restoresInBackground = false
 
     private var cancellables: Set<AnyCancellable> = []
@@ -42,6 +47,9 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     private var loadedRequest: OSMPlaybackLoadRequest?
     private var activeTracks: (audio: Int?, subtitle: Int?)
     private var assScript: OSMASSScript?
+    /// Whether the subtitle inside a transcoded stream is to be shown. It becomes known some time after loading.
+    private var showsStreamSubtitle = false
+    private var screenOutput: (item: AVPlayerItem, output: AVPlayerItemVideoOutput)?
 
     /// While the video is released in the background and rebuilt afterwards the engine publishes empty tracks, a zero
     /// clock and passing states. None of that is playback the session should follow.
@@ -213,6 +221,19 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.onAirPlayPictureChange?($0) }
             .store(in: &cancellables)
+
+        Publishers.CombineLatest3(engine.$discTitles, engine.$selectedDiscTitle, engine.$discChapters)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] titles, active, chapters in
+                // Empty between two loads as well as for everything that is no disc.
+                guard let self, !self.holdsEngineState, !titles.isEmpty else { return }
+                self.onDiscChange?(OSMDisc(
+                    titles: titles.map { .init(id: $0.id, playlist: $0.playlist, duration: $0.durationSeconds) },
+                    activeTitleId: active?.id,
+                    chapters: chapters.map { .init(id: $0.id, start: $0.startSeconds) }
+                ))
+            }
+            .store(in: &cancellables)
     }
 
     private func publishTracks(_ audios: [TrackInfo], _ activeAudio: Int?, _ subs: [TrackInfo], _ activeSub: Int?) {
@@ -229,7 +250,14 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
             )
         }
         activeTracks = (activeAudio, activeSub)
+        if showsStreamSubtitle { selectStreamSubtitle() }
         onTracksChange?(audioList, activeAudio, subList, activeSub)
+    }
+
+    private func selectStreamSubtitle() {
+        guard let track = engine.subtitleTracks.first(where: { Self.streamSubtitleTrackIDs.contains($0.id) }),
+              engine.activeSubtitleTrackIndex != track.id else { return }
+        engine.selectSubtitleTrack(index: track.id)
     }
 
     private var activeASSHeader: String? {
@@ -380,19 +408,27 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         if !request.suppressNativeSubtitles, let subId = request.initialSubtitleTrackId, subId >= 0 {
             options.initialSubtitleTrackID = subId
         }
-        options.externalSubtitles = request.externalSubtitles.map {
+        let externalSubtitles = request.externalSubtitles.map {
             ExternalSubtitleTrack(url: $0.url, name: $0.title, language: $0.language)
         }
+        options.nativeRemoteHLS = request.isTranscoded
+        // Declared up front, the engine would hand them to the system along with an HLS stream, without their style.
+        if !request.isTranscoded { options.externalSubtitles = externalSubtitles }
+        showsStreamSubtitle = false
 
         _ = try await engine.load(
             url: request.url,
             startPosition: request.startPosition,
             options: options,
-            audioSourceStreamIndex: request.initialAudioStreamIndex.map(Int32.init),
-            discPlaylist: request.blurayPlaylist.map { String(format: "%05d.mpls", $0) }
+            audioSourceStreamIndex: request.isTranscoded ? nil : request.initialAudioStreamIndex.map(Int32.init),
+            discTitleID: request.discTitleId,
+            discPlaylist: request.discTitleId == nil ? request.blurayPlaylist.map { String(format: "%05d.mpls", $0) } : nil
         )
+        if request.isTranscoded { externalSubtitles.forEach { engine.addExternalSubtitleTrack($0) } }
         if request.suppressNativeSubtitles {
             engine.clearSubtitle()
+        } else if request.isTranscoded {
+            selectSubtitleTrack(id: request.initialSubtitleTrackId)
         }
         // Asked for when Picture in Picture started, but it ends with the item.
         if engine.pictureInPictureActive { engine.setNativeSubtitleRendering(true) }
@@ -411,9 +447,21 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
         engine.stop()
     }
     public func setRate(_ rate: Float) { engine.setRate(rate) }
+    public func setVolume(_ volume: Float) { engine.volume = volume }
 
     public func seek(to seconds: TimeInterval) async {
         await engine.seek(to: max(0, seconds))
+    }
+
+    public func seek(toDiscChapter id: Int) { engine.selectChapter(id: id) }
+
+    /// Everything fetched for the loaded item so far. `nil` while that is unknown.
+    public var downloadedBytes: Int64? {
+        // The engine hands an original to the system over a connection inside the device, which says nothing about the
+        // network, whereas the system fetches a converted stream itself.
+        loadedRequest?.isTranscoded == true
+            ? engine.liveTelemetry?.networkTransferredBytes
+            : engine.liveTelemetry?.demuxerBytesFetched
     }
 
     public func selectAudioTrack(id: Int) {
@@ -421,6 +469,15 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
     }
 
     public func selectSubtitleTrack(id: Int?) {
+        if loadedRequest?.isTranscoded == true {
+            // The system would go on drawing the subtitle of the stream underneath another one.
+            engine.clearSubtitle()
+            showsStreamSubtitle = id.map { $0 >= 0 && $0 < Self.externalSubtitleTrackIDBase } ?? false
+            if showsStreamSubtitle {
+                selectStreamSubtitle()
+                return
+            }
+        }
         if let id, id >= 0 {
             engine.selectSubtitleTrack(index: id)
         } else {
@@ -438,12 +495,41 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
 
     /// Decodes a still from data the engine already holds. `nil` when that position is not cached.
     public func scrubStill(at seconds: TimeInterval) async -> CGImage? {
-        guard engine.supportsCacheBackedStills else { return nil }
+        guard hasStills else { return nil }
         return await engine.scrubThumbnail(atSeconds: seconds)
     }
 
+    var hasStills: Bool { engine.supportsCacheBackedStills }
+
     public func releaseScrubStills() async {
         await engine.releaseScrubPreviewDecoders()
+    }
+
+    /// A small copy of the frame the system player shows, `nil` right after the first call.
+    func frameOnScreen() -> CGImage? {
+        guard let item = engine.currentAVPlayer?.currentItem else { return nil }
+        if screenOutput?.item !== item {
+            stopReadingFrames()
+            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 480,
+                kCVPixelBufferHeightKey as String: 270
+            ])
+            item.add(output)
+            screenOutput = (item, output)
+        }
+        guard let output = screenOutput?.output,
+              let buffer = output.copyPixelBuffer(
+                forItemTime: output.itemTime(forHostTime: CACurrentMediaTime()), itemTimeForDisplay: nil
+              ) else { return nil }
+        var image: CGImage?
+        VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image)
+        return image
+    }
+
+    func stopReadingFrames() {
+        if let screenOutput { screenOutput.item.remove(screenOutput.output) }
+        screenOutput = nil
     }
 
     private static func formatVideoRange(_ format: VideoFormat) -> String {
