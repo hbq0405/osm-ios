@@ -105,6 +105,7 @@ struct OSMMusicNowPlayingSheet: View {
 
     @State private var showLyrics = false
     @State private var showQueue = false
+    @State private var savingTrack: OSMMediaItem?
     @State private var isScrubbing = false
     @State private var scrubPosition: TimeInterval = 0
 
@@ -265,6 +266,19 @@ struct OSMMusicNowPlayingSheet: View {
 
                             Spacer()
 
+                            Button {
+                                savingTrack = track
+                            } label: {
+                                Label("保存到歌单", systemImage: "text.badge.plus")
+                                    .labelStyle(.iconOnly)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(OSMTheme.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .osmGlassPill()
+                            }
+                            .buttonStyle(.plain)
+
                             Button(role: .destructive) {
                                 player.stop()
                                 dismiss()
@@ -297,10 +311,11 @@ struct OSMMusicNowPlayingSheet: View {
                 }
             }
             .sheet(isPresented: $showQueue) {
-                queueSheet
+                OSMMusicQueueSheet(player: player)
                     .presentationDetents([.medium, .large])
                     .presentationBackground(.ultraThinMaterial)
             }
+            .sheet(item: $savingTrack) { OSMPlaylistPickerSheet(track: $0) }
         }
     }
 
@@ -331,9 +346,13 @@ struct OSMMusicNowPlayingSheet: View {
                     Image(systemName: "text.quote")
                         .font(.largeTitle)
                         .foregroundStyle(OSMTheme.textSecondary.opacity(0.6))
-                    Text("暂无 LRC 或内嵌歌词")
+                    Text(player.lyricsError ?? "没有找到歌词")
                         .font(.subheadline)
                         .foregroundStyle(OSMTheme.textSecondary)
+                    if player.lyricsError != nil {
+                        Button("重试") { player.reloadLyrics() }
+                            .buttonStyle(.bordered)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -372,11 +391,32 @@ struct OSMMusicNowPlayingSheet: View {
         .frame(maxHeight: .infinity)
     }
 
-    private var queueSheet: some View {
+    private func artistAndAlbumText(for track: OSMMediaItem) -> String {
+        let artists = track.artists?.joined(separator: " / ") ?? track.albumArtist ?? ""
+        if !artists.isEmpty, let album = track.album, !album.isEmpty {
+            return "\(artists) · \(album)"
+        }
+        return artists.isEmpty ? (track.album ?? "未知歌手") : artists
+    }
+
+    private func formatTime(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
+        let total = Int(seconds)
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+/// A view of its own, so that the ticking playback position does not lay out the whole queue again and again.
+private struct OSMMusicQueueSheet: View {
+    @Environment(OSMAppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    let player: OSMMusicPlayerManager
+
+    var body: some View {
         NavigationStack {
             List {
-                ForEach(Array(player.queue.enumerated()), id: \.offset) { idx, item in
-                    let isCurrent = idx == player.currentIndex
+                ForEach(Array(player.queue.items.enumerated()), id: \.element.id) { idx, item in
+                    let isCurrent = idx == player.queue.currentIndex
                     Button {
                         player.selectQueueIndex(idx)
                     } label: {
@@ -413,27 +453,40 @@ struct OSMMusicNowPlayingSheet: View {
                         }
                     }
                 }
+                .onDelete { offsets in
+                    for index in offsets.sorted(by: >) { player.removeFromQueue(at: index) }
+                    if player.queue.items.isEmpty { dismiss() }
+                }
+                .onMove { player.moveInQueue(from: $0, to: $1) }
+
+                if player.queue.hasMore {
+                    Button("已加载 \(player.queue.items.count) 首，继续加载") {
+                        player.loadMoreIfNeeded(force: true)
+                    }
+                    .font(.caption)
+                    .frame(maxWidth: .infinity)
+                    .id(player.queue.items.count)
+                    .onAppear { player.loadMoreIfNeeded(force: true) }
+                }
             }
-            .navigationTitle("播放队列（\(player.queue.count)）")
+            .navigationTitle("播放队列（\(player.queue.totalCount)）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) { EditButton() }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("清空", role: .destructive) {
+                        player.stop()
+                        dismiss()
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showQueue = false }
+                    Button("完成") { dismiss() }
                 }
             }
         }
     }
 
-    private func artistAndAlbumText(for track: OSMMediaItem) -> String {
-        let artists = track.artists?.joined(separator: " / ") ?? track.albumArtist ?? ""
-        if !artists.isEmpty, let album = track.album, !album.isEmpty {
-            return "\(artists) · \(album)"
-        }
-        return artists.isEmpty ? (track.album ?? "未知歌手") : artists
-    }
-
     private func formatTime(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
         let total = Int(seconds)
         return String(format: "%02d:%02d", total / 60, total % 60)
     }

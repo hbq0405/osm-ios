@@ -22,6 +22,7 @@ public enum OSMTheme {
     public static let hairlineStrong = emerald.opacity(0.36)
 
     // MARK: - Dynamic Server Theme Hex Parsing
+    /// Lightened as far as needed to read on `canvas`: the color may have been picked for the light web page.
     public static func color(fromHex hex: String?) -> Color {
         guard let raw = hex?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return emerald
@@ -30,10 +31,17 @@ public enum OSMTheme {
         guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else {
             return emerald
         }
-        let r = Double((value >> 16) & 0xFF) / 255.0
-        let g = Double((value >> 8) & 0xFF) / 255.0
-        let b = Double(value & 0xFF) / 255.0
-        return Color(red: r, green: g, blue: b)
+        var rgb = [16, 8, 0].map { Double((value >> $0) & 0xFF) / 255.0 }
+        // 0.21 is a contrast of about 4.5 : 1 (WCAG).
+        while relativeLuminance(rgb) < 0.21 {
+            rgb = rgb.map { $0 + (1 - $0) * 0.05 }
+        }
+        return Color(red: rgb[0], green: rgb[1], blue: rgb[2])
+    }
+
+    private static func relativeLuminance(_ rgb: [Double]) -> Double {
+        let linear = rgb.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
     }
 }
 

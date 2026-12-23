@@ -15,6 +15,9 @@ dist/
 *.dSYM.zip
 *.dSYM
 
+# Fetched by scripts/fetch-onnxruntime.sh
+Packages/OSMPhotoAI/Frameworks/
+
 # Signing & local overrides
 *.mobileprovision
 *.p12

@@ -183,6 +183,9 @@ public enum OSMPlaybackAddressResolver {
                 targetId = item.id
                 tag = item.imageTags?["Backdrop"]
             }
+        } else if type == "Logo", item.imageTags?["Logo"]?.isEmpty != false, let parentId = item.parentLogoItemId {
+            targetId = parentId
+            tag = item.parentLogoImageTag
         } else {
             targetId = item.id
             tag = item.imageTags?[type] ?? (type == "Primary" ? item.primaryImageTag : nil)
@@ -208,6 +211,25 @@ public enum OSMPlaybackAddressResolver {
         }
 
         return nil
+    }
+
+    /// A picture of TMDb, fetched by the server: the phone may have no way to reach TMDb itself.
+    /// - Parameters:
+    ///   - path: as TMDb gives it. Some posters come from elsewhere and are complete addresses.
+    ///   - tmdbSize: one of the sizes TMDb has, like `w342`.
+    public static func tmdbProxyImageURL(serverBaseURL: String, path: String, tmdbSize: String, maxWidth: Int) -> URL? {
+        if path.isEmpty { return nil }
+        let base = OSMURLNormalizer.normalizeBaseURL(serverBaseURL)
+        let isComplete = path.hasPrefix("https://") || path.hasPrefix("http://")
+        var comps = URLComponents(string: "\(base)/api/image_proxy")
+        comps?.queryItems = [
+            URLQueryItem(name: "url", value: isComplete ? path : "https://image.tmdb.org/t/p/\(tmdbSize)\(path)"),
+            URLQueryItem(name: "maxWidth", value: String(maxWidth)),
+        ]
+        // A plus sign would arrive as a space.
+        let query = comps?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        comps?.percentEncodedQuery = query
+        return comps?.url
     }
 
     public static func previewThumbnailURL(

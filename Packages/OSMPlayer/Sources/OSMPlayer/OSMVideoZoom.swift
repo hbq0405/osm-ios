@@ -14,6 +14,8 @@ public final class OSMVideoZoom: NSObject, UIScrollViewDelegate {
     public private(set) var isZoomed = false
     /// Keeps filling the screen across rotation and episodes of another shape.
     public private(set) var isFilling = false
+    /// Whether black bars that are part of the video may leave the screen to make its picture larger.
+    public var cropsBlackBars = true
     /// The picture in the coordinates of the video surface.
     public private(set) var pictureRect: CGRect?
 
@@ -24,6 +26,7 @@ public final class OSMVideoZoom: NSObject, UIScrollViewDelegate {
     @ObservationIgnored fileprivate var pages = 0
     @ObservationIgnored private var geometry = OSMVideoZoomGeometry(container: .zero, video: .zero)
     @ObservationIgnored private var videoSize: CGSize = .zero
+    @ObservationIgnored private var pictureHeight: CGFloat = 1
     @ObservationIgnored private var isPinching = false
     /// Last offset under `geometry`: on a size change the scroll view corrects its own before anyone can ask for it.
     @ObservationIgnored private var offset: CGPoint = .zero
@@ -59,27 +62,40 @@ public final class OSMVideoZoom: NSObject, UIScrollViewDelegate {
 
     public func setFilling(_ fills: Bool) {
         isFilling = fills
-        zoom(to: fills ? geometry.fillScale : 1, center: CGPoint(x: 0.5, y: 0.5))
+        zoom(to: fills ? geometry.fillScale : geometry.restScale, center: CGPoint(x: 0.5, y: 0.5))
     }
 
-    fileprivate func setVideoSize(_ size: CGSize) {
-        guard size != videoSize else { return }
+    fileprivate func setVideo(size: CGSize, pictureHeight: CGFloat) {
+        guard size != videoSize || pictureHeight != self.pictureHeight else { return }
         videoSize = size
+        self.pictureHeight = pictureHeight
         updateGeometry()
     }
 
     /// Follows rotation, window size and picture shape, keeping the scale and the visible part of the picture.
     private func updateGeometry() {
-        let updated = OSMVideoZoomGeometry(container: scrollView.bounds.size, video: videoSize)
+        let updated = OSMVideoZoomGeometry(
+            container: scrollView.bounds.size, video: videoSize, pictureHeight: pictureHeight
+        )
         guard updated != geometry, updated.container.width > 0, updated.container.height > 0 else { return }
         let center = geometry.center(offset: offset, scale: scale)
-        let target = isFilling ? updated.fillScale : min(max(1, scale), updated.maximumScale)
+        let target = isFilling ? updated.fillScale
+            : isZoomed ? min(max(updated.restScale, scale), updated.maximumScale) : updated.restScale
+        let isResized = updated.container != geometry.container || updated.fitted != geometry.fitted
         geometry = updated
         scrollView.maximumZoomScale = updated.maximumScale
+        guard isResized else {
+            // Only the bars were found or came back: grow or shrink in front of the viewer.
+            scrollView.minimumZoomScale = updated.restScale
+            zoom(to: target, center: center)
+            return
+        }
+        scrollView.minimumZoomScale = 1
         scrollView.zoomScale = 1
         playerView.frame = CGRect(origin: .zero, size: updated.container)
         scrollView.contentSize = updated.container
         scrollView.zoomScale = target
+        scrollView.minimumZoomScale = updated.restScale
         scrollView.contentOffset = updated.offset(center: center, scale: target)
         publish()
     }
@@ -97,7 +113,7 @@ public final class OSMVideoZoom: NSObject, UIScrollViewDelegate {
         offset = scrollView.contentOffset
         let current = scrollView.zoomScale
         if scale != current { scale = current }
-        let zoomed = current > 1.01
+        let zoomed = current > geometry.restScale * 1.01
         if isZoomed != zoomed { isZoomed = zoomed }
         let rect = geometry.pictureRect(offset: offset, scale: current)
         if pictureRect != rect { pictureRect = rect }
@@ -123,7 +139,7 @@ public final class OSMVideoZoom: NSObject, UIScrollViewDelegate {
         guard isPinching else { return }
         isPinching = false
         let target = geometry.settledScale(scale)
-        if target > 1, target == geometry.fillScale {
+        if target > geometry.restScale, target == geometry.fillScale {
             isFilling = true
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
@@ -147,11 +163,13 @@ public struct OSMAetherVideoSurface: UIViewRepresentable {
     private let backend: AetherPlayerBackend
     private let zoom: OSMVideoZoom
     private let videoSize: CGSize
+    private let pictureHeight: CGFloat
 
-    public init(backend: AetherPlayerBackend, zoom: OSMVideoZoom, videoSize: CGSize) {
+    public init(backend: AetherPlayerBackend, zoom: OSMVideoZoom, videoSize: CGSize, pictureHeight: CGFloat) {
         self.backend = backend
         self.zoom = zoom
         self.videoSize = videoSize
+        self.pictureHeight = pictureHeight
     }
 
     public func makeCoordinator() -> OSMVideoZoom { zoom }
@@ -164,7 +182,7 @@ public struct OSMAetherVideoSurface: UIViewRepresentable {
     }
 
     public func updateUIView(_ uiView: UIScrollView, context: Context) {
-        zoom.setVideoSize(videoSize)
+        zoom.setVideo(size: videoSize, pictureHeight: zoom.cropsBlackBars ? pictureHeight : 1)
     }
 
     public static func dismantleUIView(_ uiView: UIScrollView, coordinator: OSMVideoZoom) {

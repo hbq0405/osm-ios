@@ -57,8 +57,13 @@ public final class OSMVideoPlayback: Identifiable, OSMNowPlayingOwner {
         guard !hasStarted, let api = appState.api else { return }
         hasStarted = true
         let sessionID = appState.sessionID
-        session.onStopReported = { [appState] in
-            if appState.sessionID == sessionID { appState.userStateDidChange() }
+        let scope = appState.preferenceScope
+        session.onStopReported = { [appState] unsent in
+            if let unsent {
+                appState.keepUnsentStop(OSMUnsentStop(payload: unsent), scope: scope)
+            } else if appState.sessionID == sessionID {
+                appState.userStateDidChange()
+            }
         }
         session.onFinished = { [weak self] in self?.didFinish() }
         session.start(
@@ -67,7 +72,11 @@ public final class OSMVideoPlayback: Identifiable, OSMNowPlayingOwner {
             prefs: appState.preferencesStore,
             preferenceScope: appState.preferenceScope,
             preferredSourceId: launch.preferredSourceId,
-            startFromBeginning: launch.startFromBeginning
+            tracks: launch.tracks,
+            startFromBeginning: launch.startFromBeginning,
+            knownPositions: appState.unsentStops.mapValues(\.resumeSeconds),
+            musicVideos: launch.musicVideos,
+            prefersMusicAudio: appState.preferences?.prefersMusicVideoAudio == true
         )
         follow()
     }

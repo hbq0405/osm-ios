@@ -62,6 +62,28 @@ public struct OSMRenderedSubtitleCue: Identifiable, Sendable {
     }
 }
 
+/// What a Blu-ray or DVD image has to choose from.
+public struct OSMDisc: Equatable, Sendable {
+    public struct Title: Identifiable, Equatable, Sendable {
+        public let id: Int
+        /// The playlist file of a Blu-ray, e.g. "00800.mpls".
+        public let playlist: String?
+        public let duration: TimeInterval
+    }
+
+    public struct Chapter: Identifiable, Equatable, Sendable {
+        public let id: Int
+        public let start: TimeInterval
+    }
+
+    public let titles: [Title]
+    public let activeTitleId: Int?
+    /// Those of the active title.
+    public let chapters: [Chapter]
+    /// The title that opens by itself: the film or episode the server knows about.
+    public internal(set) var featureTitleId: Int?
+}
+
 /// What the events of an ASS subtitle track refer to.
 public struct OSMASSScript: Sendable {
     /// Changes with the contents, which are too large to be compared.
@@ -142,6 +164,8 @@ public protocol OSMPlayerBackendProtocol: AnyObject {
     var onASSScriptChange: ((OSMASSScript?) -> Void)? { get set }
     var onVideoSizeChange: ((CGSize) -> Void)? { get set }
     var onAirPlayPictureChange: ((OSMAirPlayPicture) -> Void)? { get set }
+    /// Only called for disc images.
+    var onDiscChange: ((OSMDisc) -> Void)? { get set }
 
     /// Whether a load should replace the running item instead of following a `stop()`: with a gap in between, Picture in
     /// Picture closes and iOS refuses to start the next item in the background.
@@ -152,7 +176,10 @@ public protocol OSMPlayerBackendProtocol: AnyObject {
     func togglePlayPause()
     func stop()
     func setRate(_ rate: Float)
+    /// 0 to 1. Also holds for what is loaded later.
+    func setVolume(_ volume: Float)
     func seek(to seconds: TimeInterval) async
+    func seek(toDiscChapter id: Int)
     func selectAudioTrack(id: Int)
     func selectSubtitleTrack(id: Int?)
     /// Whether the video was released in the background and has to be rebuilt before it can play again.
@@ -173,19 +200,53 @@ public protocol OSMPlaybackSessionAPI: Sendable {
     var userId: String { get async }
     func currentEndpoint() async throws -> String
     func fetchPlaybackInfo(itemId: String) async throws -> OSMPlaybackInfoResponse
+    func requestTranscode(itemId: String, request: OSMTranscodeRequest) async throws -> OSMTranscodeResponse
+    func stopTranscode(sessionId: String) async
     func fetchNextEpisode(itemId: String) async throws -> OSMMediaItem?
-    func fetchSeasons(seriesId: String) async throws -> [OSMMediaItem]
-    func fetchEpisodes(seriesId: String, seasonId: String?, startIndex: Int, limit: Int) async throws -> OSMItemsPage<OSMMediaItem>
+    func fetchPreviousEpisode(of item: OSMMediaItem) async throws -> OSMMediaItem?
+    func fetchLiveChapters(itemId: String, mediaSourceId: String, revision: Int64) async throws -> OSMLiveChapters
+    func fetchSubtitleOffsets(itemId: String, mediaSourceId: String, translationKey: String?) async throws -> [String: Int]
+    func saveSubtitleOffset(
+        itemId: String, mediaSourceId: String, subtitleKey: String, milliseconds: Int, translationKey: String?
+    ) async throws
     func fetchPreviewThumbnails(itemId: String, mediaSourceId: String) async throws -> OSMPreviewThumbnails?
+    func fetchPreviewThumbnail(itemId: String, mediaSourceId: String, frame: OSMPreviewThumbnails.Frame) async throws -> Data
     func fetchDanmaku(itemId: String, playSessionId: String, start: TimeInterval) async throws -> OSMDanmakuResponse
     func fetchDanmakuPreference() async throws -> OSMDanmakuPreference
     func setDanmakuEnabled(_ enabled: Bool) async throws
     func reportPlaybackStarted(_ payload: OSMPlaybackReportPayload) async
     func reportPlaybackProgress(_ payload: OSMPlaybackReportPayload) async
-    func reportPlaybackStopped(_ payload: OSMPlaybackReportPayload) async
+    /// `false` when the server could not be reached.
+    func reportPlaybackStopped(_ payload: OSMPlaybackReportPayload) async -> Bool
 }
 
 extension OSMAPIClient: OSMPlaybackSessionAPI {}
+
+/// Tracks to start with instead of the remembered ones, by the server's stream index.
+public struct OSMInitialTracks: Sendable, Equatable {
+    public var audio: Int?
+    public var subtitle: OSMSubtitleSelection?
+
+    public init(audio: Int? = nil, subtitle: OSMSubtitleSelection? = nil) {
+        self.audio = audio
+        self.subtitle = subtitle
+    }
+}
+
+/// A stream the server converts for the running item.
+public struct OSMActiveTranscode: Equatable, Sendable {
+    let sessionId: String
+    public let method: String
+    /// The embedded subtitle the server delivers with the stream.
+    let subtitleIndex: Int?
+    /// That subtitle is part of the picture.
+    let burnsSubtitle: Bool
+
+    /// Whether switching to this embedded subtitle, or away from all of them, needs no other stream.
+    func covers(embeddedSubtitle index: Int?) -> Bool {
+        index == subtitleIndex || (index == nil && !burnsSubtitle)
+    }
+}
 
 public enum OSMNextEpisodeState: Equatable, Sendable {
     case none
@@ -221,7 +282,11 @@ public struct OSMPlaybackLoadRequest: Sendable {
     public internal(set) var initialSubtitleTrackId: Int?
     public internal(set) var suppressNativeSubtitles: Bool
     public let blurayPlaylist: Int?
+    /// Another title of the disc than the one that opens by itself, see `OSMDisc`.
+    public let discTitleId: Int?
     public let externalSubtitles: [OSMExternalSubtitleRequest]
+    /// An HLS stream converted by the server, with one audio track and at most one subtitle of its own.
+    public let isTranscoded: Bool
 
     public init(
         url: URL,
@@ -233,7 +298,9 @@ public struct OSMPlaybackLoadRequest: Sendable {
         initialSubtitleTrackId: Int? = nil,
         suppressNativeSubtitles: Bool = false,
         blurayPlaylist: Int? = nil,
-        externalSubtitles: [OSMExternalSubtitleRequest] = []
+        discTitleId: Int? = nil,
+        externalSubtitles: [OSMExternalSubtitleRequest] = [],
+        isTranscoded: Bool = false
     ) {
         self.url = url
         self.httpHeaders = httpHeaders
@@ -244,6 +311,8 @@ public struct OSMPlaybackLoadRequest: Sendable {
         self.initialSubtitleTrackId = initialSubtitleTrackId
         self.suppressNativeSubtitles = suppressNativeSubtitles
         self.blurayPlaylist = blurayPlaylist
+        self.discTitleId = discTitleId
         self.externalSubtitles = externalSubtitles
+        self.isTranscoded = isTranscoded
     }
 }

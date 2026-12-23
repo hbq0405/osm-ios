@@ -25,7 +25,8 @@ let package = Package(
                 .product(name: "Nuke", package: "Nuke"),
                 .product(name: "NukeUI", package: "Nuke")
             ],
-            path: "Sources/OSMDesignSystem"
+            path: "Sources/OSMDesignSystem",
+            resources: [.process("Resources")]
         )
     ]
 )

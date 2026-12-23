@@ -1,9 +1,11 @@
 import OSMCore
 import OSMDesignSystem
+import OSMPlayer
 import SwiftUI
 
 struct MediaDetailView: View {
     @Environment(OSMAppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
     let itemId: String
     let initialItem: OSMMediaItem?
 
@@ -12,13 +14,20 @@ struct MediaDetailView: View {
     @State private var playbackTarget: OSMMediaItem?
     @State private var seasons: [OSMMediaItem] = []
     @State private var selectedSeasonId: String = ""
-    @State private var episodes: [OSMMediaItem] = []
-    @State private var episodesTotalCount = 0
+    @State private var episodePage = OSMEpisodePage()
+    /// Stays where it is when earlier episodes are added.
+    @State private var firstEpisodeId: String?
     @State private var isLoadingEpisodes = false
     @State private var episodesTask: Task<Void, Never>?
     @State private var episodesRequestID: UInt64 = 0
     @State private var similar: [OSMMediaItem] = []
+    /// The collections of a movie.
+    @State private var collections: [OSMMediaItem] = []
+    /// The movies of a collection; `nil` until read.
+    @State private var members: [OSMMediaItem]?
+    @State private var membersError: String?
     @State private var selectedSourceId: String = ""
+    @State private var pickedTracks = OSMInitialTracks()
     @State private var isLoading = true
     @State private var isFavorite = false
     @State private var confirmedFavorite = false
@@ -31,6 +40,7 @@ struct MediaDetailView: View {
     @State private var failedActionRetry: (() -> Void)?
 
     private var activeItem: OSMMediaItem? { item ?? initialItem }
+    private var episodes: [OSMMediaItem] { episodePage.items }
 
     private var playableTarget: OSMMediaItem? {
         guard let cur = activeItem else { return nil }
@@ -48,6 +58,10 @@ struct MediaDetailView: View {
     }
 
     var body: some View {
+        ScrollViewReader { page($0) }
+    }
+
+    private func page(_ proxy: ScrollViewProxy) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 if let media = activeItem {
@@ -92,8 +106,10 @@ struct MediaDetailView: View {
 
                     // Seasons & Episodes
                     if media.type == "Series" || media.type == "Season" {
-                        episodeSection
+                        episodeSection(proxy)
                     }
+
+                    if media.type == "BoxSet" { memberSection }
 
                     // Cast & Crew
                     if let people = media.people, !people.isEmpty {
@@ -119,32 +135,8 @@ struct MediaDetailView: View {
                         }
                     }
 
-                    // Similar
-                    if !similar.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("相似推荐")
-                                .font(.headline.weight(.bold))
-                                .foregroundStyle(OSMTheme.textPrimary)
-                                .padding(.horizontal, 18)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(spacing: 13) {
-                                    ForEach(similar.map(appState.displayed)) { sim in
-                                        NavigationLink(value: sim) {
-                                            OSMPosterCard(
-                                                item: sim,
-                                                imageURL: appState.imageURL(for: sim, type: "Primary", maxWidth: 360),
-                                                accent: appState.accentColor
-                                            )
-                                            .frame(width: 118)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .osmItemMenu(sim)
-                                    }
-                                }
-                                .padding(.horizontal, 18)
-                            }
-                        }
-                    }
+                    if !collections.isEmpty { shelf("所属合集", collections) }
+                    if !similar.isEmpty { shelf("相似推荐", similar) }
                 } else if isLoading {
                     ProgressView().tint(appState.accentColor)
                         .frame(maxWidth: .infinity, minHeight: 300)
@@ -154,15 +146,41 @@ struct MediaDetailView: View {
         }
         .ignoresSafeArea(edges: .top)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let media = activeItem, appState.canRefreshMetadata(of: media) || appState.canDelete(media) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        OSMMaintenanceMenuItems(item: media)
+                        if appState.canDelete(media), let sources = media.mediaSources, sources.count > 1 {
+                            Menu("删除其中一个版本") {
+                                ForEach(sources) { source in
+                                    Button(source.name ?? source.id, role: .destructive) {
+                                        appState.deletion = OSMDeletion(item: media, version: source)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("管理")
+                }
+            }
+        }
+        .onChange(of: appState.deletedItemId) { _, deleted in
+            if deleted == itemId { dismiss() }
+        }
         .navigationDestination(for: OSMMediaItem.self) { next in
             MediaDetailView(itemId: next.id, initialItem: next)
         }
+        .osmDiscoveryDestinations()
         .navigationDestination(for: OSMPersonCredit.self) { person in
             PersonDetailView(credit: person)
         }
         .task(id: itemId) {
             // Runs again when coming back from a pushed page: keep the loaded data and selected season.
             if !hasLoaded { await loadDetail() }
+            if collections.isEmpty, members == nil { await loadCollections() }
             if similar.isEmpty { await loadSimilar() }
         }
         .onChange(of: appState.userStateRevision) { _, _ in
@@ -172,8 +190,60 @@ struct MediaDetailView: View {
             item = item?.applying(change)
             playbackTarget = playbackTarget?.applying(change)
             seasons = seasons.map { $0.applying(change) }
-            episodes = episodes.map { $0.applying(change) }
+            episodePage.items = episodes.map { $0.applying(change) }
             similar = similar.map { $0.applying(change) }
+            members = members?.map { $0.applying(change) }
+        }
+    }
+
+    private func shelf(_ title: String, _ items: [OSMMediaItem]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.headline.weight(.bold))
+                .foregroundStyle(OSMTheme.textPrimary)
+                .padding(.horizontal, 18)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 13) {
+                    ForEach(items.map(appState.displayed)) { item in
+                        poster(item).frame(width: appState.posterWidth(118))
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    private func poster(_ item: OSMMediaItem) -> some View {
+        NavigationLink(value: item) {
+            OSMPosterCard(
+                item: item,
+                imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
+                accent: appState.accentColor
+            )
+        }
+        .buttonStyle(.plain)
+        .osmItemMenu(item)
+    }
+
+    @ViewBuilder
+    private var memberSection: some View {
+        if let members {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: appState.posterWidth(112), maximum: appState.posterWidth(170)), spacing: 13)],
+                spacing: 16
+            ) {
+                ForEach(members.map(appState.displayed)) { poster($0) }
+            }
+            .padding(.horizontal, 18)
+            if members.isEmpty {
+                ContentUnavailableView("这个合集里没有可以观看的影片", systemImage: "rectangle.stack")
+            }
+        } else if let membersError {
+            HomeSectionFailure(message: membersError) { await loadCollections() }
+                .frame(maxWidth: .infinity)
+        } else {
+            ProgressView().tint(appState.accentColor)
+                .frame(maxWidth: .infinity, minHeight: 160)
         }
     }
 
@@ -221,22 +291,24 @@ struct MediaDetailView: View {
             )
 
             VStack(spacing: 8) {
-                Text(media.name)
-                    .font(.title.weight(.bold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 20)
+                OSMTitleLogo(
+                    media.name,
+                    url: media.useLogoAsTitle == true ? appState.imageURL(for: media, type: "Logo", maxWidth: 720) : nil,
+                    font: .title.weight(.bold),
+                    height: 96
+                )
+                .frame(maxWidth: 340)
+                .padding(.horizontal, 20)
 
                 HStack(spacing: 10) {
+                    if let status = media.subscriptionStatus {
+                        Text(status)
+                    }
                     if let year = media.productionYear {
                         Text(String(year))
                     }
                     if media.durationSeconds > 60 {
                         Text("\(Int(media.durationSeconds / 60)) 分钟")
-                    }
-                    if let rating = media.primaryRatingText {
-                        Label(rating, systemImage: "star.fill")
-                            .foregroundStyle(OSMTheme.amber)
                     }
                     if let cert = media.customRating ?? media.officialRating, !cert.isEmpty {
                         Text(cert)
@@ -247,6 +319,8 @@ struct MediaDetailView: View {
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.86))
+
+                if !media.ratings.isEmpty { OSMRatingsView(media.ratings, size: 18) }
 
                 if let genres = media.genres, !genres.isEmpty {
                     HStack(spacing: 6) {
@@ -270,7 +344,9 @@ struct MediaDetailView: View {
             if let target = playableTarget {
                 let hasResume = target.resumePositionSeconds > 15
                 Button {
-                    appState.play(item: target, sourceId: selectedSourceId.isEmpty ? nil : selectedSourceId)
+                    appState.play(item: target, sourceId: selectedSourceId.isEmpty ? nil : selectedSourceId, tracks: pickedTracks)
+                    // The player may choose others from here on.
+                    pickedTracks = OSMInitialTracks()
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "play.fill")
@@ -284,24 +360,40 @@ struct MediaDetailView: View {
                 }
             }
 
-            Button {
-                Task { await toggleFavorite() }
-            } label: {
-                Image(systemName: isFavorite ? "heart.fill" : "heart")
-                    .font(.headline)
-                    .foregroundStyle(isFavorite ? OSMTheme.crimson : OSMTheme.textPrimary)
-                    .frame(width: 48, height: 48)
-                    .osmGlassPill()
+            // Neither for a collection nor for a title that is not in the library.
+            if media.id.hasPrefix("item-") {
+                Button {
+                    Task { await toggleFavorite() }
+                } label: {
+                    Image(systemName: isFavorite ? "heart.fill" : "heart")
+                        .font(.headline)
+                        .foregroundStyle(isFavorite ? OSMTheme.crimson : OSMTheme.textPrimary)
+                        .frame(width: 48, height: 48)
+                        .osmGlassPill()
+                }
+
+                Button {
+                    Task { await togglePlayed() }
+                } label: {
+                    Image(systemName: isPlayed ? "checkmark.circle.fill" : "checkmark.circle")
+                        .font(.headline)
+                        .foregroundStyle(isPlayed ? appState.accentColor : OSMTheme.textPrimary)
+                        .frame(width: 48, height: 48)
+                        .osmGlassPill()
+                }
             }
 
-            Button {
-                Task { await togglePlayed() }
-            } label: {
-                Image(systemName: isPlayed ? "checkmark.circle.fill" : "checkmark.circle")
-                    .font(.headline)
-                    .foregroundStyle(isPlayed ? appState.accentColor : OSMTheme.textPrimary)
-                    .frame(width: 48, height: 48)
-                    .osmGlassPill()
+            if appState.hasDiscoveryAccess, let title = OSMDiscoveryItem(media) {
+                NavigationLink(value: OSMDiscoveryRoute.title(
+                    title, posterURL: appState.imageURL(for: media, type: "Primary", maxWidth: 360)
+                )) {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .font(.headline)
+                        .foregroundStyle(OSMTheme.textPrimary)
+                        .frame(width: 48, height: 48)
+                        .osmGlassPill()
+                }
+                .accessibilityLabel("订阅与找资源")
             }
         }
         .padding(.horizontal, 18)
@@ -334,6 +426,7 @@ struct MediaDetailView: View {
                 }
 
                 if let activeSrc = sources.first(where: { $0.id == selectedSourceId }) ?? sources.first {
+                    OSMTrackPreselection(item: media, source: activeSrc, tracks: $pickedTracks)
                     let badges = buildBadges(for: activeSrc)
                     if !badges.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -359,7 +452,7 @@ struct MediaDetailView: View {
         }
     }
 
-    private var episodeSection: some View {
+    private func episodeSection(_ proxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             if seasons.count > 1 {
                 ScrollViewReader { proxy in
@@ -370,7 +463,7 @@ struct MediaDetailView: View {
                                 Button {
                                     guard selectedSeasonId != season.id else { return }
                                     selectedSeasonId = season.id
-                                    triggerLoadEpisodes(seasonId: season.id, reset: true)
+                                    triggerLoadEpisodes(seasonId: season.id)
                                 } label: {
                                     Text(season.name)
                                         .font(.subheadline.weight(.semibold))
@@ -392,6 +485,12 @@ struct MediaDetailView: View {
 
             if !episodes.isEmpty {
                 VStack(spacing: 10) {
+                    if episodePage.hasEarlier {
+                        moreEpisodesButton("加载前面的剧集（前面还有 \(episodePage.start) 集）") {
+                            firstEpisodeId = episodes.first?.id
+                            await loadMoreEpisodes(earlier: true)
+                        }
+                    }
                     ForEach(episodes.map(appState.displayed)) { ep in
                         Button {
                             if ep.isPlayable {
@@ -448,44 +547,51 @@ struct MediaDetailView: View {
                             }
                             .padding(10)
                             .osmGlassCard(cornerRadius: 16)
+                            // The cropped part of a tall picture would take taps meant for the rows next to this one.
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(!ep.isPlayable)
                         .osmItemMenu(ep)
-                        .onAppear {
-                            if ep.id == episodes.last?.id,
-                               episodes.count < episodesTotalCount,
-                               !isLoadingEpisodes {
-                                triggerLoadEpisodes(seasonId: selectedSeasonId, reset: false)
-                            }
-                        }
                     }
 
                     if isLoadingEpisodes {
                         ProgressView().tint(appState.accentColor)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
-                    } else if episodes.count < episodesTotalCount {
-                        Button {
-                            triggerLoadEpisodes(seasonId: selectedSeasonId, reset: false)
-                        } label: {
-                            Text("加载更多剧集（已加载 \(episodes.count) / \(episodesTotalCount)）")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(appState.accentColor)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .osmGlassCard(cornerRadius: 12)
+                    } else if episodePage.hasLater {
+                        moreEpisodesButton("加载更多剧集（后面还有 \(episodePage.total - episodePage.end) 集）") {
+                            await loadMoreEpisodes(earlier: false)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 18)
+                .onChange(of: episodePage.start) { _, _ in
+                    // New rows above have pushed the ones on screen down.
+                    if let firstEpisodeId { proxy.scrollTo(firstEpisodeId, anchor: UnitPoint(x: 0.5, y: 0.4)) }
+                    firstEpisodeId = nil
+                }
             } else if isLoadingEpisodes {
                 ProgressView().tint(appState.accentColor)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 18)
             }
         }
+    }
+
+    private func moreEpisodesButton(_ title: String, action: @escaping () async -> Void) -> some View {
+        Button {
+            Task { await action() }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(appState.accentColor)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .osmGlassCard(cornerRadius: 12)
+        }
+        .buttonStyle(.plain)
+        .disabled(isLoadingEpisodes)
     }
 
     private func buildBadges(for source: OSMMediaSource) -> [String] {
@@ -550,15 +656,14 @@ struct MediaDetailView: View {
                 self.playbackTarget = loadedTarget
                 if let seasonId = OSMSeriesPlayback.defaultSeasonId(target: loadedTarget, seasons: loadedSeasons) {
                     self.selectedSeasonId = seasonId
-                    await loadEpisodes(seasonId: seasonId, seriesId: detail.id, reset: true)
+                    await loadEpisodes(seasonId: seasonId, seriesId: detail.id)
                 }
             } else if detail.type == "Season", let sid = detail.seriesId {
                 self.selectedSeasonId = detail.id
-                async let targetRequest = api.fetchPlaybackTarget(seriesId: sid, seasonId: detail.id)
-                await loadEpisodes(seasonId: detail.id, seriesId: sid, reset: true)
-                let loadedTarget = (try? await targetRequest) ?? nil
+                let loadedTarget = (try? await api.fetchPlaybackTarget(seriesId: sid, seasonId: detail.id)) ?? nil
                 guard !Task.isCancelled, appState.sessionID == sessionID else { return }
                 self.playbackTarget = loadedTarget
+                await loadEpisodes(seasonId: detail.id, seriesId: sid)
             }
 
             // Leaving mid-load cancels the task: load again next time.
@@ -568,8 +673,31 @@ struct MediaDetailView: View {
         }
     }
 
+    /// The collections of a movie, or the movies of a collection.
+    private func loadCollections() async {
+        guard let api = appState.api, let type = activeItem?.type else { return }
+        let sessionID = appState.sessionID
+        if type == "Movie", itemId.hasPrefix("item-") {
+            let loaded = (try? await api.fetchCollections(itemId: itemId)) ?? []
+            guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+            collections = loaded
+        } else if type == "BoxSet" {
+            membersError = nil
+            do {
+                let loaded = try await api.fetchLibraryItems(
+                    parentId: itemId, sortBy: "PremiereDate", sortOrder: "Ascending", limit: 200
+                )
+                guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+                members = loaded.items
+            } catch {
+                guard !Task.isCancelled, appState.sessionID == sessionID else { return }
+                membersError = error.localizedDescription
+            }
+        }
+    }
+
     private func loadSimilar() async {
-        guard hasLoaded, let api = appState.api else { return }
+        guard hasLoaded, activeItem?.type != "BoxSet", let api = appState.api else { return }
         let sessionID = appState.sessionID
         let sims = (try? await api.fetchSimilarItems(itemId: itemId, limit: 12)) ?? []
         guard !Task.isCancelled, appState.sessionID == sessionID else { return }
@@ -610,40 +738,49 @@ struct MediaDetailView: View {
         if let loadedSeasons, !loadedSeasons.isEmpty { seasons = loadedSeasons }
 
         let seasonId = selectedSeasonId
+        let current = episodePage
         guard !seasonId.isEmpty, !episodes.isEmpty,
-              let page = try? await api.fetchEpisodes(seriesId: seriesId, seasonId: seasonId, limit: max(100, episodes.count)),
-              userStateRequestID == reqID, appState.sessionID == sessionID,
-              selectedSeasonId == seasonId, !episodes.isEmpty else { return }
-        episodes = page.items
-        episodesTotalCount = max(page.totalRecordCount, episodes.count)
+              let page = try? await api.refetchEpisodes(current, seriesId: seriesId, seasonId: seasonId),
+              userStateRequestID == reqID, appState.sessionID == sessionID, selectedSeasonId == seasonId,
+              // More may have been added to the list meanwhile. That is as recent.
+              episodePage.start == current.start, episodePage.end == current.end else { return }
+        episodePage = page
     }
 
-    private func triggerLoadEpisodes(seasonId: String, seriesId: String? = nil, reset: Bool) {
-        if reset {
-            episodesTask?.cancel()
-            episodesTask = Task {
-                await loadEpisodes(seasonId: seasonId, seriesId: seriesId, reset: true)
-            }
-        } else {
-            guard !isLoadingEpisodes else { return }
-            episodesTask = Task {
-                await loadEpisodes(seasonId: seasonId, seriesId: seriesId, reset: false)
-            }
+    private func triggerLoadEpisodes(seasonId: String) {
+        episodesTask?.cancel()
+        episodesTask = Task { await loadEpisodes(seasonId: seasonId) }
+    }
+
+    private func loadEpisodes(seasonId: String, seriesId: String? = nil) async {
+        guard let sid = seriesId ?? activeItem?.seriesId ?? activeItem?.id else { return }
+        episodePage = OSMEpisodePage()
+        // Where the play button continues, if that is in this season.
+        let target = playbackTarget.flatMap { ($0.seasonId ?? $0.parentId) == seasonId && $0.userData?.played != true ? $0 : nil }
+        let isWatched = seasons.first { $0.id == seasonId }?.userData?.played == true
+        await requestEpisodes { api in
+            if target == nil, isWatched { return try await api.fetchEpisodePage(seriesId: sid, seasonId: seasonId) }
+            return try await api.fetchOpeningEpisodes(seriesId: sid, seasonId: seasonId, anchorId: target?.id)
         }
     }
 
-    private func loadEpisodes(seasonId: String, seriesId: String? = nil, reset: Bool) async {
-        guard let api = appState.api, let sid = seriesId ?? activeItem?.seriesId ?? activeItem?.id else { return }
-        if !reset && isLoadingEpisodes { return }
+    private func loadMoreEpisodes(earlier: Bool) async {
+        guard !isLoadingEpisodes, let sid = activeItem?.seriesId ?? activeItem?.id else { return }
+        let seasonId = selectedSeasonId
+        let end = episodePage.start
+        let start = earlier ? max(0, end - OSMEpisodePage.size) : episodePage.end
+        await requestEpisodes { api in
+            try await api.fetchEpisodePage(
+                seriesId: sid, seasonId: seasonId, startIndex: start, limit: earlier ? end - start : OSMEpisodePage.size
+            )
+        }
+    }
 
+    private func requestEpisodes(_ request: (OSMAPIClient) async throws -> OSMEpisodePage) async {
+        guard let api = appState.api else { return }
         episodesRequestID &+= 1
         let reqID = episodesRequestID
         let sessionID = appState.sessionID
-
-        if reset {
-            episodes = []
-            episodesTotalCount = 0
-        }
 
         isLoadingEpisodes = true
         defer {
@@ -651,20 +788,9 @@ struct MediaDetailView: View {
                 isLoadingEpisodes = false
             }
         }
-
-        let start = reset ? 0 : episodes.count
-        if let page = try? await api.fetchEpisodes(seriesId: sid, seasonId: seasonId, startIndex: start, limit: 100) {
-            guard episodesRequestID == reqID,
-                  !Task.isCancelled,
-                  appState.sessionID == sessionID else { return }
-            if reset {
-                self.episodes = page.items
-            } else {
-                let existingIds = Set(self.episodes.map(\.id))
-                self.episodes.append(contentsOf: page.items.filter { !existingIds.contains($0.id) })
-            }
-            self.episodesTotalCount = max(page.totalRecordCount, self.episodes.count)
-        }
+        guard let page = try? await request(api), episodesRequestID == reqID,
+              !Task.isCancelled, appState.sessionID == sessionID else { return }
+        if episodes.isEmpty { episodePage = page } else { episodePage.add(page) }
     }
 
     private func toggleFavorite(desiredState: Bool? = nil) async {

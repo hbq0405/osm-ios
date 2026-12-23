@@ -22,6 +22,7 @@ struct OSMiOSApp: App {
 
 struct OSMRootContainerView: View {
     @Environment(OSMAppState.self) private var appState
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -39,10 +40,16 @@ struct OSMRootContainerView: View {
             } else if appState.isLoggedIn {
                 OSMMainShellView()
                     .osmActionNotice()
+                    .osmMaintenanceAlerts(inSearch: false)
                     .id(appState.sessionID)
             } else {
                 LoginView()
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await appState.refreshPreferences() } }
+            // Also `.inactive`: the app switcher or a notification does not leave the foreground.
+            appState.ingestMonitor.setForeground(phase != .background)
         }
         .osmPlayerCover(inSearch: false)
         .sheet(isPresented: Binding(
@@ -163,9 +170,15 @@ struct OSMMainShellView: View {
             List(appState.visibleTabs, selection: Binding<OSMRootTab?>(
                 get: { tab },
                 set: { if let v = $0 { appState.selectedTab = v } }
-            )) { tab in
-                Label(tab.title, systemImage: tab.icon)
-                    .tag(tab)
+            )) { row in
+                Label(row.title, systemImage: row.icon)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contentShape(.rect)
+                    .tag(row)
+                    // The list does not report a tap on the row that is selected already, and none at all under a gesture.
+                    .onTapGesture {
+                        if row == tab { appState.select(tab) } else { appState.selectedTab = row }
+                    }
             }
             .navigationTitle(appState.activeAccount?.serverName ?? "OSM")
             .toolbar {
@@ -206,7 +219,7 @@ struct OSMMainShellView: View {
                             let isSelected = appState.selectedTab == tab
                             Button {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                    appState.selectedTab = tab
+                                    appState.select(tab)
                                 }
                             } label: {
                                 VStack(spacing: 3) {
@@ -272,17 +285,17 @@ struct OSMMainShellView: View {
         }
     }
 
-    @ViewBuilder
     private func tabContent(for tab: OSMRootTab) -> some View {
-        switch tab {
-        case .home:
-            NavigationStack { HomeView() }
-        case .library:
-            NavigationStack { LibraryOverviewView() }
-        case .discover:
-            NavigationStack { DiscoverHubView() }
-        case .manage:
-            NavigationStack { ManageAndProfileView() }
+        NavigationStack(path: Binding(
+            get: { appState.tabPaths[tab] ?? NavigationPath() },
+            set: { appState.tabPaths[tab] = $0 }
+        )) {
+            switch tab {
+            case .home: HomeView()
+            case .library: LibraryOverviewView()
+            case .discover: DiscoverHubView()
+            case .manage: ManageAndProfileView()
+            }
         }
     }
 }

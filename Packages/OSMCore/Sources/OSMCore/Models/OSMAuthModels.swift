@@ -49,22 +49,6 @@ public struct OSMServerBranding: Sendable, Codable, Equatable {
     }
 }
 
-public struct OSMServerAppearance: Sendable, Codable, Equatable {
-    public let revision: String?
-    public let mode: String?
-    public let themeColor: String?
-    public let backgroundUrl: String?
-    public let glassOpacity: Double?
-
-    enum CodingKeys: String, CodingKey {
-        case revision
-        case mode
-        case themeColor = "theme_color"
-        case backgroundUrl = "background_url"
-        case glassOpacity = "glass_opacity"
-    }
-}
-
 public struct OSMUserPolicy: Sendable, Codable, Equatable {
     public let isAdministrator: Bool
     public let isDisabled: Bool

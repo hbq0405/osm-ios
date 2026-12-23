@@ -90,8 +90,21 @@ public struct OSMDanmakuSettings: Sendable, Codable, Equatable {
     /// The share of the screen, from the top, that they may cover.
     public var area: Double = 0.5
     public var speed: Double = 1
+    /// In the accent color instead of the colors the comments came with.
+    public var usesThemeColor = false
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fontSize = try c.decode(Double.self, forKey: .fontSize)
+        opacity = try c.decode(Double.self, forKey: .opacity)
+        density = try c.decode(Double.self, forKey: .density)
+        area = try c.decode(Double.self, forKey: .area)
+        speed = try c.decode(Double.self, forKey: .speed)
+        // Missing in settings saved by earlier versions, which would otherwise be lost as a whole.
+        usesThemeColor = try c.decodeIfPresent(Bool.self, forKey: .usesThemeColor) ?? false
+    }
 
     /// Seconds of video for which a comment is on screen.
     public var displayTime: TimeInterval { 8 / speed }

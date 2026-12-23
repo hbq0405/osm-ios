@@ -16,9 +16,12 @@ struct OSMFullScreenPlayerView: View {
     @State private var hideControlsTask: Task<Void, Never>?
     @State private var isLocked = false
     @State private var showStatsHUD = false
+    @State private var titleItem: OSMMediaItem?
     @State private var showTrackSheet = false
     @State private var showEpisodeSheet = false
     @State private var showDanmakuSheet = false
+    @State private var showDiscMenu = false
+    @AppStorage("osm.ios.player.showsInfoLine") private var showsInfoLine = false
     /// Tells why no danmaku appear, for a moment after they have been switched on.
     @State private var explainsDanmaku = false
     @State private var isLongPressSpeedBoost = false
@@ -55,6 +58,13 @@ struct OSMFullScreenPlayerView: View {
     private var session: OSMPlayerSession { playback.session }
     private var zoom: OSMVideoZoom { playback.zoom }
     private var item: OSMMediaItem { session.item ?? playback.launch.item }
+    /// The version to search for black bars, if the screen, turned sideways, is wider than the video. Otherwise the picture
+    /// is as wide as the screen anyway.
+    private var blackBarSearch: String? {
+        let video = session.videoPresentationSize
+        let isWider = max(screenSize.width, screenSize.height) * video.height > min(screenSize.width, screenSize.height) * video.width * 1.02
+        return isWider ? session.activeSource?.id : nil
+    }
     private var showsControls: Bool { controlsVisible && !isLocked }
     /// The progress bar also shows while dragging across the picture with the controls hidden.
     private var showsBottomBar: Bool { showsControls || scrub.isActive }
@@ -91,8 +101,14 @@ struct OSMFullScreenPlayerView: View {
 
             // Active Hardware Video Render Surface (AetherEngine)
             if let aether = session.aetherBackend {
-                OSMAetherVideoSurface(backend: aether, zoom: zoom, videoSize: session.videoPresentationSize)
-                    .ignoresSafeArea()
+                OSMAetherVideoSurface(
+                    backend: aether, zoom: zoom,
+                    videoSize: session.videoPresentationSize, pictureHeight: session.pictureHeight
+                )
+                .ignoresSafeArea()
+                .task(id: blackBarSearch) {
+                    if blackBarSearch != nil { await session.findBlackBars() }
+                }
             }
 
             // Subtitle Overlay Layer (embedded/external text, PGS bitmap, and live subtitle translation)
@@ -139,11 +155,11 @@ struct OSMFullScreenPlayerView: View {
             }
 
             // Skip / Subtitle Translation Notice Toast
-            if let toast = session.skipToastMessage ?? session.subtitleTranslationNotice
+            if let toast = session.toastMessage ?? session.subtitleTranslationNotice
                 ?? (explainsDanmaku ? session.danmaku.absence?.message : nil) {
                 VStack {
                     HStack(spacing: 6) {
-                        if session.skipToastMessage == nil && session.isSubtitleTranslationActive {
+                        if session.toastMessage == nil && session.isSubtitleTranslationActive {
                             Image(systemName: "sparkles")
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(appState.accentColor)
@@ -211,6 +227,11 @@ struct OSMFullScreenPlayerView: View {
                 .presentationDetents([.medium, .large])
                 .presentationBackground(.ultraThinMaterial)
         }
+        .sheet(isPresented: $showDiscMenu) {
+            OSMDiscMenuSheet(session: session)
+                .presentationDetents([.medium, .large])
+                .presentationBackground(.ultraThinMaterial)
+        }
         .task(id: explainsDanmaku) {
             guard explainsDanmaku else { return }
             try? await Task.sleep(for: .seconds(6))
@@ -229,6 +250,7 @@ struct OSMFullScreenPlayerView: View {
             default: break
             }
         }
+        .task(id: titleItemId) { await loadTitleItem() }
         .onChange(of: session.item?.id) { _, _ in
             // A drag or a held finger belongs to the episode it started in.
             scrub.cancel()
@@ -354,12 +376,15 @@ struct OSMFullScreenPlayerView: View {
                         }
                     }
                 } else {
-                    HStack(spacing: 12) {
-                        closePlayerButton
-                        titleText.layoutPriority(1)
-                        Spacer(minLength: 12)
-                        outputButtons
-                        topActions
+                    VStack(alignment: .trailing, spacing: 6) {
+                        HStack(spacing: 12) {
+                            closePlayerButton
+                            titleText.layoutPriority(1)
+                            Spacer(minLength: 12)
+                            outputButtons
+                            topActions
+                        }
+                        if showsInfoLine { OSMPlayerInfoLine(backend: session.aetherBackend) }
                     }
                 }
             }
@@ -397,11 +422,41 @@ struct OSMFullScreenPlayerView: View {
         .animation(.easeInOut(duration: 0.2), value: scrub.isActive)
     }
 
+    @ViewBuilder
     private var titleText: some View {
-        Text(displayTitle)
-            .font(.headline.weight(.bold))
-            .foregroundStyle(.white)
-            .lineLimit(1)
+        if let titleItem, titleItem.id == titleItemId, titleItem.useLogoAsTitle == true,
+           let logo = appState.imageURL(for: titleItem, type: "Logo", maxWidth: 480) {
+            VStack(alignment: .leading, spacing: 3) {
+                OSMTitleLogo(titleItem.name, url: logo, font: .headline.weight(.bold), height: 30, alignment: .leading)
+                    .frame(maxWidth: 180)
+                if item.id != titleItem.id {
+                    Text(episodeTitle(item))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+            }
+        } else {
+            Text(displayTitle)
+                .font(.headline.weight(.bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+    }
+
+    /// The film, or the series of an episode: what the title logo belongs to.
+    private var titleItemId: String { item.type == "Episode" ? item.seriesId ?? item.id : item.id }
+
+    /// Only item details tell whether the logo is to be used.
+    private func loadTitleItem() async {
+        let id = titleItemId
+        guard titleItem?.id != id else { return }
+        if item.id == id, item.useLogoAsTitle != nil {
+            titleItem = item
+        } else {
+            let loaded = try? await appState.api?.fetchItemDetail(itemId: id)
+            if !Task.isCancelled { titleItem = loaded }
+        }
     }
 
     private var closePlayerButton: some View {
@@ -462,6 +517,13 @@ struct OSMFullScreenPlayerView: View {
 
     private var moreMenu: some View {
         Menu {
+            if session.disc != nil {
+                Button {
+                    showDiscMenu = true
+                } label: {
+                    Label("原盘菜单", systemImage: "opticaldisc")
+                }
+            }
             if session.sources.count > 1 {
                 Picker(selection: Binding(
                     get: { session.activeSource?.id ?? "" },
@@ -478,10 +540,20 @@ struct OSMFullScreenPlayerView: View {
             Toggle(isOn: Binding(get: { zoom.isFilling }, set: { zoom.setFilling($0) })) {
                 Label("画面填满屏幕", systemImage: "arrow.up.left.and.arrow.down.right")
             }
+            if session.pictureHeight < 1 {
+                Toggle(isOn: Binding(get: { zoom.cropsBlackBars }, set: { zoom.cropsBlackBars = $0 })) {
+                    Label("裁掉片源自带黑边", systemImage: "rectangle.compress.vertical")
+                }
+            }
             Button {
                 showDanmakuSheet = true
             } label: {
                 Label("弹幕设置", systemImage: "captions.bubble")
+            }
+            if !isCompactWidth {
+                Toggle(isOn: $showsInfoLine) {
+                    Label("时间和网速", systemImage: "clock")
+                }
             }
             Toggle(isOn: $showStatsHUD.animation()) {
                 Label("诊断信息", systemImage: "waveform.path.ecg")
@@ -557,7 +629,25 @@ struct OSMFullScreenPlayerView: View {
                 )
             }
             .accessibilityLabel("字幕音轨")
+
+            Menu {
+                Picker("画质", selection: Binding(get: { session.quality }, set: { session.setQuality($0) })) {
+                    ForEach(OSMPlaybackQuality.all) { Text($0.label).tag($0) }
+                }
+            } label: {
+                pillLabel(
+                    iconsOnly ? nil : playedQuality.shortLabel,
+                    systemImage: "dial.medium",
+                    tint: session.transcode != nil ? appState.accentColor : nil
+                )
+            }
+            .accessibilityLabel("画质")
         }
+    }
+
+    /// The original plays in place of a quality the server did not deliver.
+    private var playedQuality: OSMPlaybackQuality {
+        session.quality.isTranscoded && session.transcode == nil && session.status != .loading ? .original : session.quality
     }
 
     private func pillLabel(_ title: String?, systemImage: String, tint: Color? = nil) -> some View {
@@ -624,11 +714,12 @@ struct OSMFullScreenPlayerView: View {
     /// the line below it.
     private var transportButtons: some View {
         HStack(spacing: isCompactWidth ? 14 : 20) {
-            let isEpisode = item.type == "Episode"
+            let isMusicVideo = session.musicVideos != nil
+            let hasNeighbors = item.type == "Episode" || isMusicVideo
             // A video on its way back after a background trip can already be told to play or not.
             let isPlaying = session.isRestoring ? session.playsAfterRestore : session.status.isPlaying
-            if isEpisode {
-                transportButton("backward.end.fill", label: "上一集", enabled: session.previousEpisode != nil) {
+            if hasNeighbors {
+                transportButton("backward.end.fill", label: isMusicVideo ? "上一个" : "上一集", enabled: session.previousEpisode != nil) {
                     if let previous = session.previousEpisode { session.play(previous) }
                 }
             }
@@ -656,8 +747,8 @@ struct OSMFullScreenPlayerView: View {
             transportButton("goforward.10", label: "快进 10 秒") {
                 Task { await session.seekRelative(Self.seekStep) }
             }
-            if isEpisode {
-                transportButton("forward.end.fill", label: "下一集", enabled: session.nextEpisode.episode != nil) {
+            if hasNeighbors {
+                transportButton("forward.end.fill", label: isMusicVideo ? "下一个" : "下一集", enabled: session.nextEpisode.episode != nil) {
                     if let next = session.nextEpisode.episode { session.play(next) }
                 }
             }
@@ -685,18 +776,20 @@ struct OSMFullScreenPlayerView: View {
 
     @ViewBuilder
     private var endedCard: some View {
+        let next = session.musicVideos == nil ? "下一集" : "下一个 MV"
+        let title = session.musicVideos == nil ? "本集已播完" : "这个 MV 已播完"
         switch session.nextEpisode {
         case .loading:
-            stageCard(icon: "checkmark.circle.fill", title: "本集已播完", message: "正在读取下一集…") {
+            stageCard(icon: "checkmark.circle.fill", title: title, message: "正在读取\(next)…") {
                 ProgressView()
             }
-        case .available(let next):
-            stageCard(icon: "checkmark.circle.fill", title: "本集已播完", message: "下一集：\(episodeTitle(next))") {
+        case .available(let episode):
+            stageCard(icon: "checkmark.circle.fill", title: title, message: "\(next)：\(episodeTitle(episode))") {
                 Button("重播") { session.replay() }.buttonStyle(.bordered)
-                Button("播放下一集") { session.play(next) }.buttonStyle(.borderedProminent)
+                Button("播放\(next)") { session.play(episode) }.buttonStyle(.borderedProminent)
             }
         case .failed:
-            stageCard(icon: "wifi.exclamationmark", title: "本集已播完", message: "无法读取下一集") {
+            stageCard(icon: "wifi.exclamationmark", title: title, message: "无法读取\(next)") {
                 Button("重播") { session.replay() }.buttonStyle(.bordered)
                 Button("重试") { session.retryNextEpisode() }.buttonStyle(.borderedProminent)
             }
@@ -815,6 +908,11 @@ struct OSMFullScreenPlayerView: View {
                 .font(.caption.weight(.bold))
                 .foregroundStyle(appState.accentColor)
             Text("引擎：AetherEngine")
+            if let transcode = session.transcode {
+                Text("播放方式：服务器转码 \(session.quality.isTranscoded ? session.quality.label : "") \(transcode.method)")
+            } else {
+                Text("播放方式：原画直放")
+            }
             Text("视频解码：\(session.diagnostics.displayVideoDecoder)")
             if !session.diagnostics.audioDecoder.isEmpty {
                 Text("音频管线：\(session.diagnostics.audioDecoder)")
@@ -838,6 +936,17 @@ struct OSMFullScreenPlayerView: View {
     private var trackAndSubtitleSheet: some View {
         NavigationStack {
             List {
+                if session.musicAudio.isAvailable {
+                    Section {
+                        Toggle("播放音乐原声", isOn: Binding(
+                            get: { session.musicAudio.isSelected },
+                            set: { $0 ? session.musicAudio.select() : session.musicAudio.deselect() }
+                        ))
+                    } footer: {
+                        Text(musicAudioCaption)
+                    }
+                }
+
                 Section("音频轨道（切季自动记忆序号）") {
                     if session.audioTracks.isEmpty {
                         Text("正在识别音轨…").foregroundStyle(OSMTheme.textSecondary)
@@ -853,6 +962,15 @@ struct OSMFullScreenPlayerView: View {
                                     Image(systemName: "checkmark").foregroundStyle(appState.accentColor)
                                 }
                             }
+                        }
+                    }
+                    if let ordinal = session.lockedAudioOrdinal {
+                        Button("自动选择，解除本季锁定") { session.unlockAudioTrack() }
+                            .foregroundStyle(appState.accentColor)
+                        if !session.audioTracks.isEmpty, !session.audioTracks.indices.contains(ordinal) {
+                            Text("本集没有本季锁定的第 \(ordinal + 1) 条音轨，有这条音轨的剧集仍会使用它。")
+                                .font(.caption)
+                                .foregroundStyle(OSMTheme.textSecondary)
                         }
                     }
                 }
@@ -914,6 +1032,13 @@ struct OSMFullScreenPlayerView: View {
                     }
                 }
 
+                if session.transcode != nil, session.activeSubtitleTrackId != nil,
+                   !session.subtitleTracks.contains(where: { $0.id == session.activeSubtitleTrackId && $0.isExternal }) {
+                    Section {} footer: {
+                        Text("转码时内嵌字幕由服务器输出，字幕样式、大小和时间偏移设置不起作用。")
+                    }
+                }
+
                 if session.assScript != nil, !session.isSubtitleTranslationActive {
                     Section {
                         Toggle("使用原始样式", isOn: Binding(
@@ -939,16 +1064,7 @@ struct OSMFullScreenPlayerView: View {
                     }
                 }
 
-                Section("字幕时间偏移（当前 \(String(format: "%+.1f", session.subtitleOffsetSeconds)) 秒）") {
-                    HStack(spacing: 12) {
-                        Button("-0.5s") { session.adjustSubtitleOffset(deltaSeconds: -0.5) }
-                        Button("-0.1s") { session.adjustSubtitleOffset(deltaSeconds: -0.1) }
-                        Button("归零") { session.adjustSubtitleOffset(deltaSeconds: -session.subtitleOffsetSeconds) }
-                        Button("+0.1s") { session.adjustSubtitleOffset(deltaSeconds: 0.1) }
-                        Button("+0.5s") { session.adjustSubtitleOffset(deltaSeconds: 0.5) }
-                    }
-                    .buttonStyle(.bordered)
-                }
+                OSMSubtitleOffsetSection(session: session)
             }
             .navigationTitle("音轨与字幕")
             .navigationBarTitleDisplayMode(.inline)
@@ -963,6 +1079,12 @@ struct OSMFullScreenPlayerView: View {
     private var displayTitle: String {
         if let series = item.seriesName { return "\(series) · \(episodeTitle(item))" }
         return item.name
+    }
+
+    private var musicAudioCaption: String {
+        if let failure = session.musicAudio.failure { return failure }
+        if session.musicAudio.isAudible { return "正在播放歌曲的声音，对白和间奏处自动换回 MV 原声" }
+        return session.musicAudio.isSelected ? "正在与歌曲对齐，或当前片段只有 MV 原声" : "用音乐库中对应歌曲的声音代替 MV 自带的声音"
     }
 
     private func episodeTitle(_ episode: OSMMediaItem) -> String {

@@ -43,6 +43,9 @@ public struct OSMPreferenceScope: Sendable, Hashable, Codable {
 /// - Danmaku switch and looks
 /// - Per-library sort and filter memory
 /// - Per-account search history
+/// - Per-account notices of what has come into the library
+/// - The account's preferences while they are locked on this device
+/// - Ends of playbacks the server has not been told yet
 public actor OSMPlaybackPreferencesStore {
     private let defaults: UserDefaults
     private let skipModeKey = "osm.ios.pref.skipMode.v1"
@@ -56,6 +59,9 @@ public actor OSMPlaybackPreferencesStore {
     private let librarySortMapKey = "osm.ios.pref.librarySort.v1"
     private let libraryFilterMapKey = "osm.ios.pref.libraryFilter.v1"
     private let searchHistoryKey = "osm.ios.pref.searchHistory.v1"
+    private let ingestStateKey = "osm.ios.pref.ingestState.v1"
+    private let lockedPreferencesKey = "osm.ios.pref.lockedPreferences.v1"
+    private let unsentStopsKey = "osm.ios.pref.unsentStops.v1"
 
     public init(suiteName: String? = nil) {
         if let suiteName, let custom = UserDefaults(suiteName: suiteName) {
@@ -114,7 +120,8 @@ public actor OSMPlaybackPreferencesStore {
         subtitleChoices(scope: scope)[titleId]
     }
 
-    public func setSubtitleChoice(_ choice: OSMSubtitleChoice, titleId: String, scope: OSMPreferenceScope = .global) {
+    /// `nil` goes back to the server's default.
+    public func setSubtitleChoice(_ choice: OSMSubtitleChoice?, titleId: String, scope: OSMPreferenceScope = .global) {
         var map = subtitleChoices(scope: scope)
         map[titleId] = choice
         saveCodable(map, forKey: storageKey(subtitleChoiceMapKey, scope: scope))
@@ -277,12 +284,49 @@ public actor OSMPlaybackPreferencesStore {
         defaults.removeObject(forKey: storageKey(searchHistoryKey, scope: scope))
     }
 
+    // MARK: - Ingest Notices
+
+    public func ingestState(scope: OSMPreferenceScope) -> OSMIngestState {
+        loadCodable(forKey: storageKey(ingestStateKey, scope: scope)) ?? OSMIngestState()
+    }
+
+    public func setIngestState(_ state: OSMIngestState, scope: OSMPreferenceScope) {
+        saveCodable(state, forKey: storageKey(ingestStateKey, scope: scope))
+    }
+
+    // MARK: - Locked Preferences
+
+    public func lockedPreferences(scope: OSMPreferenceScope) -> OSMClientPreferences? {
+        loadCodable(forKey: storageKey(lockedPreferencesKey, scope: scope))
+    }
+
+    /// `nil` unlocks them.
+    public func setLockedPreferences(_ preferences: OSMClientPreferences?, scope: OSMPreferenceScope) {
+        let key = storageKey(lockedPreferencesKey, scope: scope)
+        if let preferences {
+            saveCodable(preferences, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
     private func loadIntMap(forKey key: String) -> [String: Int] {
         guard let data = defaults.data(forKey: key),
               let decoded = try? JSONDecoder().decode([String: Int].self, from: data) else {
             return [:]
         }
         return decoded
+    }
+
+    // MARK: - Unsent Playback Reports
+
+    /// By item.
+    public func unsentStops(scope: OSMPreferenceScope) -> [String: OSMUnsentStop] {
+        loadCodable(forKey: storageKey(unsentStopsKey, scope: scope)) ?? [:]
+    }
+
+    public func setUnsentStops(_ stops: [String: OSMUnsentStop], scope: OSMPreferenceScope) {
+        saveCodable(stops, forKey: storageKey(unsentStopsKey, scope: scope))
     }
 
     private func loadCodable<T: Decodable>(forKey key: String) -> T? {

@@ -15,13 +15,16 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
   - 弹幕（DanmakuKit，锁定 `1.6.0`）：字号、透明度、密度、显示区域与速度可调，开关与服务端同步
   - ASS/SSA 特效字幕（libass，经 swift-ass-renderer `1.3.3`）：内嵌与外挂均按原始字体、颜色、位置和特效显示，内置思源黑体补缺字，可关闭
   - 字幕时间偏移与字号调节、长按 2× 倍速
+  - 播放器内可选画质：自动 / 原画，或由服务器转码为 4K、1080p、720p 的指定码率（需服务器开启转码），适合在外网节省上行带宽；只对当前影片（或正在连播的剧集）生效，打开新片恢复自动
+  - 横屏自动裁掉片源自带的上下黑边（按服务器预览图或正在播放的画面识别，转码时同样有效），可在播放器菜单关闭
   - 画中画（切后台自动进入，换集不关窗）、锁屏与控制中心控制、AirPlay 投屏
   - 实时解码诊断 HUD（未检出前显示「待检测」，如实区分硬解 / 软解）
   - 分季「第 N 音轨序号锁定」（按账号与服务器分区持久化，与 `etkn-tv` 对齐）
   - 播放开始 / 进度心跳 / 停止上报（会话同步消费，避免重复或错配）
 
 ### 2. 原生视觉与双端自适应（`OSMDesignSystem`）
-- **OSM 翡翠玻璃美学**：深石墨暗底 + OSM 翡翠松石绿强调色，支持跟随服务端主题色与 OLED 纯黑模式。
+- **OSM 翡翠玻璃美学**：深石墨暗底 + OSM 翡翠松石绿强调色，主题色跟随账号偏好，支持 OLED 纯黑模式。
+- **偏好设置多端同步**：默认音轨/字幕顺序、片头片尾处理、首页内容、卡片大小等保存在服务器账号上，与网页端共用一份。
 - **iPhone**：4 + 1 悬浮玻璃胶囊底栏 + 右侧独立圆形全局搜索入口。
 - **iPad**：原生 `NavigationSplitView` 侧栏工作台 + 自适应多列网格。
 - **图片缓存 — Nuke（锁定 `13.0.6`）**：海报、剧照、照片与头像走独立磁盘缓存并按显示尺寸缩小解码；缓存键不含令牌与主机端口，按 `(服务器, 用户)` 隔离。
@@ -44,9 +47,11 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
 ├── Packages/
 │   ├── OSMCore/                 # 纯 Swift 网络、协议模型、Keychain、SSE、路由与单元测试
 │   ├── OSMDesignSystem/         # 翡翠玻璃主题色板、海报/续播/Bento 组件
+│   ├── OSMPhotoAI/              # 照片 AI 画质修复（ONNX Runtime，在设备上运行）
 │   └── OSMPlayer/               # AetherEngine 硬解后端、弹幕、字幕层、实时翻译与锁文件
 ├── OSMApp/                      # SwiftUI 主应用（首页、媒体库、音乐、照片、详情、播放器、管理）
 ├── scripts/
+│   ├── fetch-onnxruntime.sh     # 下载并校验 ONNX Runtime（约 184 MB，不入库，编译前必须有）
 │   └── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）
 └── .github/workflows/ci.yml     # 单元测试、脚本校验、iOS Release Archive 验收与发布 CI
 ```
@@ -66,6 +71,7 @@ cd Packages/OSMCore && swift test
 
 ### 生成 Xcode 工程并调试
 ```bash
+./scripts/fetch-onnxruntime.sh
 xcodegen generate
 mkdir -p OSM.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
 cp Packages/OSMPlayer/Package.resolved OSM.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved

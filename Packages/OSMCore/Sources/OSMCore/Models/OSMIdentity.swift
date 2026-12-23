@@ -107,6 +107,23 @@ public struct OSMSavedAccount: Sendable, Codable, Identifiable, Equatable, Hasha
         self.privateAccount = privateAccount
         self.lastUsedAt = lastUsedAt
     }
+
+    /// The same account after its server was given another address or name.
+    public func moved(to server: OSMSavedServer) -> OSMSavedAccount {
+        OSMSavedAccount(
+            serverEntry: server.serverEntry,
+            serverId: server.serverId,
+            serverName: server.serverName,
+            userId: userId,
+            username: username,
+            primaryImageTag: primaryImageTag,
+            isAdministrator: isAdministrator,
+            canDiscover: canDiscover,
+            hasMusicLibrary: hasMusicLibrary,
+            privateAccount: privateAccount,
+            lastUsedAt: lastUsedAt
+        )
+    }
 }
 
 public enum OSMURLNormalizer {

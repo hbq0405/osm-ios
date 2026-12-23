@@ -8,6 +8,7 @@ struct HomeView: View {
     @State private var feed = HomeFeed()
     @State private var heroIndex = 0
     @State private var isRefreshing = false
+    @State private var openedPhotos: OSMPhotoLightboxState?
 
     private static let heroHeight: CGFloat = 460
 
@@ -29,9 +30,11 @@ struct HomeView: View {
                     sections
                 }
             }
+            // Without the carousel the first shelf starts below the account button.
+            .padding(.top, showsHero ? 0 : 56)
             .padding(.bottom, appState.musicPlayer.currentTrack != nil ? 170 : 108)
         }
-        .ignoresSafeArea(edges: .top)
+        .ignoresSafeArea(edges: showsHero ? .top : [])
         .refreshable {
             // In a task of its own: SwiftUI may cancel this one when the page updates.
             isRefreshing = true
@@ -86,8 +89,13 @@ struct HomeView: View {
         .navigationDestination(for: OSMMediaItem.self) { item in
             MediaDetailView(itemId: item.id, initialItem: item)
         }
+        .osmDiscoveryDestinations()
         .navigationDestination(for: LibraryNavTarget.self) { target in
             LibraryDestinationView(library: target.library)
+        }
+        .osmMusicDestinations()
+        .fullScreenCover(item: $openedPhotos) { opened in
+            OSMPhotoAssetLightboxView(photos: opened.photos, initialPhotoId: opened.initialPhotoId) { nil }
         }
         .task {
             // Runs again when the page comes back: only picks up what is missing.
@@ -99,10 +107,14 @@ struct HomeView: View {
         }
     }
 
+    private var showsHero: Bool {
+        appState.preferences?.homeCarousel != false && feed.heroItems?.isEmpty != true
+    }
+
     @ViewBuilder
     private var sections: some View {
         // Full-bleed Immersive Hero Carousel (MoviePilot iOS style in OSM Emerald Glass)
-        heroSection
+        if showsHero { heroSection }
 
         // Continue Watching Shelf
         let resumeItems = appState.displayedResumeItems(feed.resume.items)
@@ -144,7 +156,7 @@ struct HomeView: View {
 
         // My Libraries Strip
         let libraries = feed.libraries.items
-        if feed.libraries.isUnknown || !libraries.isEmpty {
+        if appState.preferences?.showHomeLibraries != false, feed.libraries.isUnknown || !libraries.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 sectionHeader(
                     title: "我的媒体库",
@@ -168,6 +180,7 @@ struct HomeView: View {
                                     .frame(width: 176)
                                 }
                                 .buttonStyle(.plain)
+                                .osmLibraryMenu(lib)
                             }
                         }
                         .padding(.horizontal, 18)
@@ -180,13 +193,14 @@ struct HomeView: View {
         ForEach(feed.latestLibraries) { library in
             let section = feed.latest[library.id] ?? HomeFeed.Section()
             let items = section.items
-            if section.isUnknown || !items.isEmpty {
+            // Until it has loaded, it may just as well be switched off.
+            if section.error != nil || !items.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         sectionHeader(
                             title: "最新 · \(library.name)",
                             updateFailed: !items.isEmpty && section.error != nil
-                        ) { await feed.loadLatest(library.id, appState) }
+                        ) { await feed.loadLatest(library, appState) }
                         Spacer()
                         NavigationLink(value: LibraryNavTarget(library: library)) {
                             Text("全部")
@@ -196,24 +210,13 @@ struct HomeView: View {
                         .padding(.trailing, 18)
                     }
                     if items.isEmpty {
-                        HomeShelfPlaceholder(cardWidth: 124, aspectRatio: 2.0 / 3.0, error: section.error) {
-                            await feed.loadLatest(library.id, appState)
+                        HomeShelfPlaceholder(cardWidth: appState.posterWidth(124), aspectRatio: 2.0 / 3.0, error: section.error) {
+                            await feed.loadLatest(library, appState)
                         }
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(spacing: 13) {
-                                ForEach(items.map(appState.displayed)) { item in
-                                    NavigationLink(value: item) {
-                                        OSMPosterCard(
-                                            item: item,
-                                            imageURL: appState.imageURL(for: item, type: "Primary", maxWidth: 360),
-                                            accent: appState.accentColor
-                                        )
-                                        .frame(width: 124)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .osmItemMenu(item)
-                                }
+                                ForEach(items) { latestCard($0, in: library, items) }
                             }
                             .padding(.horizontal, 18)
                         }
@@ -221,26 +224,70 @@ struct HomeView: View {
                 }
             }
         }
+        if feed.latestLibraries.contains(where: { feed.latest[$0.id]?.isLoadingFirst != false }) {
+            ProgressView().tint(appState.accentColor)
+                .frame(maxWidth: .infinity, minHeight: 60)
+        }
+    }
+
+    @ViewBuilder
+    private func latestCard(_ item: HomeFeed.LatestItem, in library: OSMMediaItem, _ shelf: [HomeFeed.LatestItem]) -> some View {
+        switch item {
+        case .media(let media):
+            let media = appState.displayed(media)
+            NavigationLink(value: media) {
+                OSMPosterCard(
+                    item: media,
+                    imageURL: appState.imageURL(for: media, type: "Primary", maxWidth: 360),
+                    accent: appState.accentColor
+                )
+                .frame(width: appState.posterWidth(124))
+            }
+            .buttonStyle(.plain)
+            .osmItemMenu(media)
+        case .album(let album):
+            NavigationLink(value: MusicGroupNavTarget(libraryId: library.id, tab: "albums", group: album, artistKey: nil)) {
+                MusicGroupCard(
+                    group: album,
+                    artworkURL: appState.musicArtworkURL(for: album, maxWidth: 360),
+                    accent: appState.accentColor
+                )
+                .frame(width: appState.posterWidth(124))
+            }
+            .buttonStyle(.plain)
+        case .photo(let photo):
+            Button {
+                let photos = shelf.compactMap { if case .photo(let photo) = $0 { photo } else { nil } }
+                openedPhotos = OSMPhotoLightboxState(photos: photos, initialPhotoId: photo.id)
+            } label: {
+                OSMPhotoGridCell(
+                    photo: photo,
+                    url: appState.photoImageURL(photoId: photo.id, size: .small),
+                    aspectRatio: 3.0 / 4.0
+                )
+                .frame(width: appState.posterWidth(124))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     /// Keeps its height while loading and after a failure, so the shelves below do not move.
     @ViewBuilder
     private var heroSection: some View {
         if let heroItems = feed.heroItems {
-            if !heroItems.isEmpty {
-                heroCarousel(heroItems)
-                    .overlay(alignment: .topTrailing) {
-                        if feed.recommendations.error != nil {
-                            retryLabel { await feed.loadRecommendations(appState) }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .osmGlassPill()
-                                .padding(.trailing, 16)
-                                .safeAreaPadding(.top)
-                                .padding(.top, 70)
-                        }
+            heroCarousel(heroItems)
+                .overlay(alignment: .topTrailing) {
+                    if feed.recommendations.error != nil {
+                        retryLabel { await feed.loadRecommendations(appState) }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .osmGlassPill()
+                            .padding(.trailing, 16)
+                            .safeAreaPadding(.top)
+                            .padding(.top, 70)
                     }
-            }
+                }
         } else {
             OSMTheme.surface
                 .frame(height: Self.heroHeight)
@@ -287,18 +334,28 @@ struct HomeView: View {
                     )
 
                     VStack(spacing: 10) {
-                        Text(item.name)
-                            .font(.title.weight(.bold))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
+                        // The server's setting only comes with the details; as in its other clients, a logo there is gets shown.
+                        let logo = item.useLogoAsTitle == false ? nil : appState.imageURL(for: item, type: "Logo", maxWidth: 720)
+                        let showsSeriesLogo = logo != nil && item.type == "Episode"
+                        OSMTitleLogo(
+                            showsSeriesLogo ? item.seriesName ?? item.name : item.name,
+                            url: logo, font: .title.weight(.bold), height: 84
+                        )
                             .shadow(color: .black.opacity(0.6), radius: 8)
+                            .frame(maxWidth: 340)
+                            .padding(.horizontal, 28)
+
+                        if showsSeriesLogo {
+                            Text([item.episodeCodeLabel, item.name].compactMap { $0 }.joined(separator: " "))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .padding(.horizontal, 28)
+                        }
+
+                        if !item.ratings.isEmpty { OSMRatingsView(item.ratings) }
 
                         HStack(spacing: 8) {
-                            if let rating = item.primaryRatingText {
-                                Label(rating, systemImage: "star.fill")
-                                    .foregroundStyle(OSMTheme.amber)
-                            }
                             if let genres = item.genres?.prefix(3), !genres.isEmpty {
                                 Text(genres.joined(separator: " · "))
                             }
@@ -422,7 +479,7 @@ private struct HomeShelfPlaceholder: View {
     }
 }
 
-private struct HomeSectionFailure: View {
+struct HomeSectionFailure: View {
     let message: String
     let retry: () async -> Void
 

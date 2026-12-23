@@ -4,6 +4,7 @@ import Foundation
 import MediaPlayer
 import Observation
 import OSMCore
+import OSMPlayer
 #if os(iOS)
 import UIKit
 #endif
@@ -50,8 +51,7 @@ public enum OSMMusicPlayMode: String, CaseIterable, Sendable {
 @MainActor
 @Observable
 public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
-    public private(set) var queue: [OSMMediaItem] = []
-    public private(set) var currentIndex: Int = -1
+    public private(set) var queue = OSMMusicQueue()
     public private(set) var isPlaying: Bool = false
     public private(set) var isLoading: Bool = false
     public private(set) var currentTime: TimeInterval = 0
@@ -61,12 +61,10 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
 
     public private(set) var lyrics: OSMParsedLyrics = .empty
     public private(set) var isLoadingLyrics: Bool = false
+    public private(set) var lyricsError: String?
     public private(set) var audioSpecText: String = ""
 
-    public var currentTrack: OSMMediaItem? {
-        guard queue.indices.contains(currentIndex) else { return nil }
-        return queue[currentIndex]
-    }
+    public var currentTrack: OSMMediaItem? { queue.current }
 
     public var activeLyricIndex: Int? {
         lyrics.activeLineIndex(at: currentTime)
@@ -90,40 +88,101 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
     private var loadTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
+    /// Where the current song starts once it is loaded.
+    private var resumePosition: TimeInterval = 0
+    /// Loads further pages of the queue.
+    private var queueTask: Task<Void, Never>?
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var loadGeneration: UInt64 = 0
     private var activeContext: MusicPlaybackContext?
     private var lastProgressReportDate: Date = .distantPast
     private weak var appState: OSMAppState?
 
+    /// Random order picks from what is loaded, so it loads this many songs of a list ahead.
+    private static let shufflePool = 1000
+
     public init() {}
 
+    /// `rest` is what the list still has on the server after `tracks`.
     public func play(
         track: OSMMediaItem,
         in tracks: [OSMMediaItem],
+        rest: OSMMusicListRest? = nil,
         mode: OSMMusicPlayMode? = nil,
         appState: OSMAppState
     ) {
         self.appState = appState
-        let audioItems = tracks.filter { $0.type == "Audio" }
-        let finalQueue = audioItems.contains(where: { $0.id == track.id }) ? audioItems : [track]
-        self.queue = finalQueue
-        self.currentIndex = finalQueue.firstIndex(where: { $0.id == track.id }) ?? 0
+        queueTask?.cancel()
+        queueTask = nil
+        queue = OSMMusicQueue(startingAt: track, in: tracks, rest: rest)
+        resumePosition = 0
         if let mode {
             self.playMode = mode
         }
         loadCurrentTrack()
     }
 
+    // MARK: - Queue
+
     public func selectQueueIndex(_ index: Int) {
-        guard queue.indices.contains(index) else { return }
-        currentIndex = index
+        guard queue.items.indices.contains(index) else { return }
+        queue.select(index)
+        resumePosition = 0
         loadCurrentTrack()
+    }
+
+    /// Without the current song playback goes on with the one after it, or stays paused there.
+    public func removeFromQueue(at index: Int) {
+        let wasPlaying = isPlaying || isLoading
+        let wasLast = index == queue.items.count - 1
+        guard queue.remove(at: index) else {
+            loadMoreIfNeeded()
+            return
+        }
+        guard !queue.items.isEmpty else {
+            stop()
+            return
+        }
+        if wasLast, playMode == .loop { queue.select(0) }
+        if wasPlaying, !wasLast || playMode == .loop || playMode == .shuffle {
+            loadCurrentTrack()
+        } else {
+            resetForCurrentTrack()
+            updateNowPlayingInfo()
+        }
+    }
+
+    public func moveInQueue(from offsets: IndexSet, to target: Int) {
+        queue.move(from: offsets, to: target)
+        loadMoreIfNeeded()
+    }
+
+    func playlistLostItem(_ itemId: String, playlist key: String) { queue.playlistLostItem(itemId, playlist: key) }
+    func playlistWasDeleted(_ key: String) { queue.playlistWasDeleted(key) }
+
+    /// `force` is for the queue on screen, which shows more of the list than playback needs yet.
+    public func loadMoreIfNeeded(force: Bool = false) {
+        guard queueTask == nil, let appState, let api = appState.api else { return }
+        func isNeeded() -> Bool {
+            queue.needsMore || (playMode == .shuffle && queue.hasMore && queue.items.count < Self.shufflePool)
+        }
+        guard isNeeded() || (force && queue.hasMore) else { return }
+        let sessionID = appState.sessionID
+        queueTask = Task {
+            repeat {
+                guard let rest = queue.rest,
+                      let page = try? await api.fetchMusicTracks(rest.query, startIndex: rest.nextStart),
+                      !Task.isCancelled, appState.sessionID == sessionID else { break }
+                // A song has been taken out of the playlist meanwhile: this page starts one too late.
+                if queue.rest == rest { queue.appendPage(page) }
+            } while isNeeded()
+            if !Task.isCancelled { queueTask = nil }
+        }
     }
 
     public func togglePlayPause() {
         guard let player, activeContext != nil else {
-            if currentTrack != nil { loadCurrentTrack() }
+            if isAwaitingSong { cancelLoading() } else if currentTrack != nil { loadCurrentTrack() }
             return
         }
         if isPlaying {
@@ -136,7 +195,11 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
         }
     }
 
+    /// There is nothing to pause yet. A song that has to be converted takes a while.
+    private var isAwaitingSong: Bool { isLoading && player == nil }
+
     public func pause() {
+        if isAwaitingSong { cancelLoading() }
         player?.pause()
         isPlaying = false
         updateNowPlayingInfo()
@@ -151,27 +214,59 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
         lyricsTask = nil
         artworkTask?.cancel()
         artworkTask = nil
+        queueTask?.cancel()
+        queueTask = nil
 
         consumeActiveContextAndReportStopped(positionSeconds: currentTime)
         teardownPlayer()
 
-        queue = []
-        currentIndex = -1
+        queue = OSMMusicQueue()
         isPlaying = false
         isLoading = false
         currentTime = 0
         duration = 0
         errorMessage = nil
         lyrics = .empty
+        lyricsError = nil
         audioSpecText = ""
         OSMNowPlayingCenter.shared.release(self)
     }
 
-    /// A video has been opened or has started to play.
+    // MARK: - Interruption
+
+    /// Everything needed to go on later where the music is now.
+    struct Snapshot {
+        let queue: OSMMusicQueue
+        let playMode: OSMMusicPlayMode
+        let position: TimeInterval
+        let wasPlaying: Bool
+    }
+
+    func snapshot() -> Snapshot? {
+        currentTrack == nil ? nil : Snapshot(queue: queue, playMode: playMode, position: currentTime, wasPlaying: isPlaying || isLoading)
+    }
+
+    /// Without a snapshot there was no music, and there is none again.
+    func restore(_ snapshot: Snapshot?) {
+        stop()
+        guard let snapshot else { return }
+        queue = snapshot.queue
+        playMode = snapshot.playMode
+        resetForCurrentTrack()
+        resumePosition = snapshot.position
+        currentTime = snapshot.position
+        if snapshot.wasPlaying { loadCurrentTrack() }
+    }
+
+    /// A video has been opened or has started to play, or the slideshow this music belongs to stands still.
     func yieldToVideo() {
         if isPlaying { pause() }
-        guard isLoading else { return }
-        // Would start by itself and pause the video. The play button loads the track again.
+        // Would start by itself and pause the video.
+        if isLoading { cancelLoading() }
+    }
+
+    /// The play button loads the track again.
+    private func cancelLoading() {
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil
@@ -181,7 +276,7 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
     }
 
     public func nextTrack(fromCompletion: Bool = false) {
-        guard !queue.isEmpty else { return }
+        guard !queue.items.isEmpty else { return }
         if fromCompletion && playMode == .repeatOne {
             seek(to: 0)
             activateAudioSession()
@@ -190,50 +285,64 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
             updateNowPlayingInfo()
             return
         }
-        if playMode == .shuffle && queue.count > 1 {
-            var next = Int.random(in: 0..<queue.count)
-            if next == currentIndex {
-                next = (currentIndex + 1) % queue.count
+        let count = queue.items.count
+        if playMode == .shuffle && count > 1 {
+            var next = Int.random(in: 0..<count)
+            if next == queue.currentIndex {
+                next = (queue.currentIndex + 1) % count
             }
-            currentIndex = next
-            loadCurrentTrack()
+            selectQueueIndex(next)
             return
         }
-        let candidate = currentIndex + 1
-        if candidate < queue.count {
-            currentIndex = candidate
-            loadCurrentTrack()
+        let candidate = queue.currentIndex + 1
+        if candidate < count {
+            selectQueueIndex(candidate)
+        } else if queue.hasMore {
+            playNextPage(fromCompletion: fromCompletion)
         } else if playMode == .loop {
-            currentIndex = 0
-            loadCurrentTrack()
+            selectQueueIndex(0)
         } else {
-            // Reached end of sequential queue: report playback stopped once and consume active context.
-            let finalPos = duration > 0 ? duration : currentTime
-            currentTime = finalPos
-            isPlaying = false
-            consumeActiveContextAndReportStopped(positionSeconds: finalPos)
-            updateNowPlayingInfo()
+            endOfQueue()
+        }
+    }
+
+    private func endOfQueue() {
+        // Report playback stopped once and consume active context.
+        let finalPos = duration > 0 ? duration : currentTime
+        currentTime = finalPos
+        isPlaying = false
+        consumeActiveContextAndReportStopped(positionSeconds: finalPos)
+        updateNowPlayingInfo()
+    }
+
+    /// The last loaded song is over before the page after it has arrived.
+    private func playNextPage(fromCompletion: Bool) {
+        loadMoreIfNeeded()
+        let gen = loadGeneration
+        let count = queue.items.count
+        Task {
+            await queueTask?.value
+            guard loadGeneration == gen else { return }
+            if queue.items.count > count || !queue.hasMore {
+                nextTrack(fromCompletion: fromCompletion)
+            } else {
+                errorMessage = "后面的歌曲没有加载成功，请重试"
+                if fromCompletion { endOfQueue() }
+            }
         }
     }
 
     public func previousTrack() {
-        guard !queue.isEmpty else { return }
+        guard !queue.items.isEmpty else { return }
         if currentTime > 4 {
             seek(to: 0)
             return
         }
-        if playMode == .shuffle && queue.count > 1 {
-            currentIndex = (currentIndex - 1 + queue.count) % queue.count
-            loadCurrentTrack()
-            return
-        }
-        let candidate = currentIndex - 1
+        let candidate = queue.currentIndex - 1
         if candidate >= 0 {
-            currentIndex = candidate
-            loadCurrentTrack()
-        } else if playMode == .loop {
-            currentIndex = queue.count - 1
-            loadCurrentTrack()
+            selectQueueIndex(candidate)
+        } else if (playMode == .loop && !queue.hasMore) || (playMode == .shuffle && queue.items.count > 1) {
+            selectQueueIndex(queue.items.count - 1)
         } else {
             seek(to: 0)
         }
@@ -243,12 +352,14 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
         let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
         currentTime = clamped
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        if player == nil { resumePosition = clamped }
         player?.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
         updateNowPlayingInfo()
     }
 
     public func cyclePlayMode() {
         playMode = playMode.next
+        loadMoreIfNeeded()
     }
 
     // MARK: - Loading & Playback
@@ -269,9 +380,9 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
         }
     }
 
-    private func loadCurrentTrack() {
+    /// Ends the song that was playing and shows the current one, not loaded yet. The play button loads it.
+    private func resetForCurrentTrack() {
         loadGeneration &+= 1
-        let gen = loadGeneration
 
         loadTask?.cancel()
         loadTask = nil
@@ -285,18 +396,29 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
         consumeActiveContextAndReportStopped(positionSeconds: currentTime)
         teardownPlayer()
 
-        guard let track = currentTrack,
-              let appState,
-              let api = appState.api else { return }
-        let expectedSessionId = appState.sessionID
-
-        isLoading = true
+        isLoading = false
         isPlaying = false
         errorMessage = nil
         currentTime = 0
-        duration = track.durationSeconds
+        resumePosition = 0
+        duration = currentTrack?.durationSeconds ?? 0
         lyrics = .empty
+        lyricsError = nil
         audioSpecText = ""
+        loadMoreIfNeeded()
+    }
+
+    private func loadCurrentTrack() {
+        let start = resumePosition
+        resetForCurrentTrack()
+        resumePosition = start
+        currentTime = start
+        guard let track = currentTrack,
+              let appState,
+              let api = appState.api else { return }
+        let gen = loadGeneration
+        let expectedSessionId = appState.sessionID
+        isLoading = true
 
         loadTask = Task { [weak self] in
             guard let self else { return }
@@ -313,7 +435,7 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
                 }
                 self.audioSpecText = Self.formatAudioSpecs(source: source)
 
-                let needsFLAC = Self.requiresFLACTranscode(source: source)
+                let needsFLAC = source.needsAudioConversion
                 let endpoint = try await api.currentEndpoint()
                 let token = await api.accessToken
                 let userId = await api.userId
@@ -339,6 +461,7 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
                 guard !Task.isCancelled,
                       self.loadGeneration == gen,
                       self.appState?.sessionID == expectedSessionId else { return }
+                let playableURL = needsFLAC ? try await OSMSongAsset.download(from: streamURL, headers: headers) : streamURL
 
                 let context = MusicPlaybackContext(
                     loadID: gen,
@@ -352,7 +475,7 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
                 )
                 self.activeContext = context
 
-                self.startAVPlayer(url: streamURL, headers: headers, context: context)
+                self.startAVPlayer(url: playableURL, headers: headers, context: context)
                 self.loadLyrics(api: api, itemId: track.id, sourceId: source.id, loadID: gen)
                 self.loadNowPlayingArtwork(appState: appState, track: track, loadID: gen, sessionID: expectedSessionId)
 
@@ -383,8 +506,7 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
 
         teardownPlayer()
         activateAudioSession()
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-        let playerItem = AVPlayerItem(asset: asset)
+        let playerItem = AVPlayerItem(asset: OSMSongAsset.asset(for: url, headers: headers))
         let avPlayer = AVPlayer(playerItem: playerItem)
         avPlayer.automaticallyWaitsToMinimizeStalling = true
 
@@ -449,6 +571,10 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
             }
         }
 
+        if resumePosition > 0 {
+            avPlayer.seek(to: CMTime(seconds: resumePosition, preferredTimescale: 600))
+            resumePosition = 0
+        }
         avPlayer.play()
         isPlaying = true
         updateNowPlayingInfo()
@@ -509,7 +635,8 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
                           self.loadGeneration == fallbackContext.loadID,
                           self.appState?.sessionID == fallbackContext.sessionID else { return }
 
-                    self.startAVPlayer(url: flacURL, headers: headers, context: fallbackContext)
+                    let file = try await OSMSongAsset.download(from: flacURL, headers: headers)
+                    self.startAVPlayer(url: file, headers: headers, context: fallbackContext)
                 } catch is CancellationError {
                     return
                 } catch {
@@ -537,13 +664,20 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
         statusCancellable?.cancel()
         statusCancellable = nil
         player?.pause()
+        if let asset = player?.currentItem?.asset as? AVURLAsset { OSMSongAsset.delete(asset.url) }
         player?.replaceCurrentItem(with: nil)
         player = nil
+    }
+
+    public func reloadLyrics() {
+        guard let context = activeContext else { return }
+        loadLyrics(api: context.api, itemId: context.track.id, sourceId: context.source.id, loadID: loadGeneration)
     }
 
     private func loadLyrics(api: OSMAPIClient, itemId: String, sourceId: String, loadID: UInt64) {
         lyricsTask?.cancel()
         isLoadingLyrics = true
+        lyricsError = nil
         lyrics = .empty
         lyricsTask = Task { [weak self] in
             defer {
@@ -553,11 +687,19 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
                     }
                 }
             }
-            guard let resp = try? await api.fetchMusicLyrics(itemId: itemId, mediaSourceId: sourceId),
-                  !Task.isCancelled else { return }
+            let result: Result<OSMMusicLyricsResponse, Error>
+            do {
+                result = .success(try await api.fetchMusicLyrics(itemId: itemId, mediaSourceId: sourceId))
+            } catch {
+                result = .failure(error)
+            }
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.loadGeneration == loadID else { return }
-                self.lyrics = OSMParsedLyrics.parse(resp.text)
+                switch result {
+                case .success(let response): self.lyrics = OSMParsedLyrics.parse(response.text)
+                case .failure(let error): self.lyricsError = error.localizedDescription
+                }
             }
         }
     }
@@ -592,7 +734,7 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
         #endif
     }
 
-    func remotePlay() { if !isPlaying { togglePlayPause() } }
+    func remotePlay() { if !isPlaying, !isAwaitingSong { togglePlayPause() } }
     func remotePause() { pause() }
     func remoteTogglePlayPause() { togglePlayPause() }
     func remoteNextTrack() { nextTrack() }
@@ -631,16 +773,6 @@ public final class OSMMusicPlayerManager: OSMNowPlayingOwner {
             }
         }
         #endif
-    }
-
-    private static func requiresFLACTranscode(source: OSMMediaSource) -> Bool {
-        let codec = (source.audioStreams.first?.codec ?? "").lowercased()
-        let container = (source.container ?? "").lowercased()
-        if codec.hasPrefix("dsd_") || ["dff", "dsdiff", "dsf"].contains(container) {
-            return true
-        }
-        let unsupported = ["dts", "ape", "wmav1", "wmav2", "wmapro", "wmalossless", "vorbis", "opus", "wavpack", "wv"]
-        return unsupported.contains(codec) || ["ape", "wma", "ogg", "opus", "wv"].contains(container)
     }
 
     private static func formatAudioSpecs(source: OSMMediaSource) -> String {

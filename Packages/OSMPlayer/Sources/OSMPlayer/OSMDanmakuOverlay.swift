@@ -9,9 +9,13 @@ public struct OSMDanmakuOverlay: UIViewRepresentable {
     private let danmaku: OSMDanmaku
     private let moment: OSMDanmakuCanvas.Moment
     private let duration: TimeInterval
+    private let themeColor: Color
 
-    public init(danmaku: OSMDanmaku, time: TimeInterval, duration: TimeInterval, isPlaying: Bool, rate: Float) {
+    public init(
+        danmaku: OSMDanmaku, time: TimeInterval, duration: TimeInterval, isPlaying: Bool, rate: Float, themeColor: Color
+    ) {
         self.danmaku = danmaku
+        self.themeColor = themeColor
         self.duration = duration
         moment = .init(time: time, isPlaying: isPlaying, rate: rate)
     }
@@ -19,6 +23,7 @@ public struct OSMDanmakuOverlay: UIViewRepresentable {
     public func makeUIView(context: Context) -> OSMDanmakuCanvas { OSMDanmakuCanvas() }
 
     public func updateUIView(_ canvas: OSMDanmakuCanvas, context: Context) {
+        canvas.themeColor = UIColor(themeColor)
         canvas.show(danmaku.timeline, settings: danmaku.settings, at: moment)
         danmaku.load(around: moment.time, duration: duration)
     }
@@ -36,6 +41,7 @@ public final class OSMDanmakuCanvas: UIView {
     /// The clock moves in smaller steps than this, even at double speed.
     private static let longestStep: TimeInterval = 2.5
 
+    var themeColor = UIColor.white
     private let danmakuView = DanmakuView(frame: .zero)
     private var timeline = OSMDanmakuTimeline()
     private var settings = OSMDanmakuSettings()
@@ -135,7 +141,9 @@ public final class OSMDanmakuCanvas: UIView {
     private func isShown(_ comment: OSMDanmakuComment) -> Bool { comment.isShown(density: settings.density) }
 
     private func model(_ comment: OSMDanmakuComment) -> OSMDanmakuModel {
-        OSMDanmakuModel(comment, font: font, displayTime: settings.displayTime)
+        OSMDanmakuModel(
+            comment, font: font, themeColor: settings.usesThemeColor ? themeColor : nil, displayTime: settings.displayTime
+        )
     }
 }
 
@@ -153,8 +161,8 @@ private final class OSMDanmakuModel: DanmakuCellModel {
     private let fill: NSAttributedString
     private let stroke: NSAttributedString
 
-    init(_ comment: OSMDanmakuComment, font: UIFont, displayTime: TimeInterval) {
-        let color = UIColor(
+    init(_ comment: OSMDanmakuComment, font: UIFont, themeColor: UIColor?, displayTime: TimeInterval) {
+        let color = themeColor ?? UIColor(
             red: CGFloat(comment.color >> 16 & 0xFF) / 255,
             green: CGFloat(comment.color >> 8 & 0xFF) / 255,
             blue: CGFloat(comment.color & 0xFF) / 255,

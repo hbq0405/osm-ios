@@ -209,6 +209,11 @@ struct OSMCoreTests {
         let resolvedOne = await store.resolveAudioStreamIndex(source: sourceOne, seriesId: "item-500", seasonNumber: 2)
         #expect(resolvedOne.streamIndex == 2)
         #expect(resolvedOne.lockedOrdinalMissing == true)
+
+        // The lock outlives an episode without that track and ends only on request.
+        #expect(await store.resolveAudioStreamIndex(source: sourceTwo, seriesId: "item-500", seasonNumber: 2).streamIndex == 4)
+        await store.clearAudioOrdinalLock(seriesId: "item-500", seasonNumber: 2)
+        #expect(await store.resolveAudioStreamIndex(source: sourceTwo, seriesId: "item-500", seasonNumber: 2).streamIndex == 1)
     }
 
     // MARK: - 5. SSE Home Event Parsing & DTO Decoding
@@ -271,7 +276,7 @@ struct OSMCoreTests {
         """
         let item = try JSONDecoder().decode(OSMMediaItem.self, from: Data(rawItem.utf8))
         #expect(item.isPlayable == true)
-        #expect(item.primaryRatingText == "8.3")
+        #expect(item.ratings == [OSMRating(source: .douban, text: "8.3")])
         #expect(abs(item.playbackProgressFraction - 0.25) < 0.001)
         let img = OSMPlaybackAddressResolver.imageURL(
             serverBaseURL: "https://osm.local:8096",
@@ -281,6 +286,51 @@ struct OSMCoreTests {
             maxWidth: 400
         )
         #expect(img?.absoluteString.contains("/api/tv/Items/item-88/Images/Primary") == true)
+    }
+
+    @Test("Each score comes from its own field, never from a general one")
+    func ratings() throws {
+        func ratings(_ fields: String) throws -> [OSMRating] {
+            try JSONDecoder().decode(OSMMediaItem.self, from: Data(#"{"Id":"item-1","Type":"Movie",\#(fields)}"#.utf8)).ratings
+        }
+        #expect(try ratings(#""IMDbRating":7.1,"ImdbRating":8.9,"CriticRating":0"#) == [
+            OSMRating(source: .imdb, text: "7.1"), OSMRating(source: .rottenTomato, text: "0%")
+        ])
+        #expect(try ratings(#""TMDbRating":6.55,"DoubanRating":8,"CriticRating":60,"IMDbRating":null"#) == [
+            OSMRating(source: .douban, text: "8.0"), OSMRating(source: .tmdb, text: "6.5"), OSMRating(source: .freshTomato, text: "60%")
+        ])
+        #expect(try ratings(#""ImdbRating":8.9,"CommunityRating":8.9,"DoubanRating":0"#).isEmpty)
+    }
+
+    @Test("Title logo: the item's own, else that of its series")
+    func titleLogo() throws {
+        func logo(_ fields: String) throws -> String? {
+            let item = try JSONDecoder().decode(OSMMediaItem.self, from: Data(#"{"Id":"item-3","Type":"Episode"\#(fields)}"#.utf8))
+            return OSMPlaybackAddressResolver.imageURL(
+                serverBaseURL: "http://osm.local", token: "t", item: item, type: "Logo", maxWidth: 720
+            )?.path
+        }
+        let series = #","ParentLogoItemId":"item-1","ParentLogoImageTag":"p""#
+        #expect(try logo(series) == "/api/tv/Items/item-1/Images/Logo")
+        #expect(try logo(series + #","ImageTags":{"Logo":"own"}"#) == "/api/tv/Items/item-3/Images/Logo")
+        #expect(try logo("") == nil)
+    }
+
+    @Test("A list asks the server again only for changes that move items or that it cannot work out")
+    func changesThatNeedReload() throws {
+        let items = [try JSONDecoder().decode(OSMMediaItem.self, from: Data(#"{"Id":"item-1","Type":"Series"}"#.utf8))]
+        func needsReload(_ id: String, _ action: OSMUserDataChange.Action, sortBy: String = "SortName", status: String = "") -> Bool {
+            var filter = OSMLibraryFilter()
+            filter.status = status
+            return OSMUserDataChange(itemId: id, action: action).needsReload(of: items, sortBy: sortBy, filter: filter)
+        }
+        #expect(!needsReload("item-1", .favorite(true)))
+        #expect(needsReload("item-1", .favorite(false), status: "IsFavorite"))
+        #expect(!needsReload("item-1", .played(true)))
+        #expect(needsReload("item-1", .played(true), status: "IsUnplayed"))
+        #expect(needsReload("item-1", .played(true), sortBy: "DatePlayed"))
+        // An episode of the series.
+        #expect(needsReload("item-9", .played(true)))
     }
 
     // MARK: - 6. Real-Time Subtitle Translation Contract
@@ -653,6 +703,43 @@ struct OSMCoreTests {
         #expect(await storeAfterRelaunch.savedAccounts().count == 1)
     }
 
+    @Test("Editing a server keeps its accounts signed in under the new address")
+    func editServer() async throws {
+        let suiteName = "osm.tests.edit.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let secrets = InMemorySecretStorage()
+        let store = OSMSessionStore(suiteName: suiteName, secrets: secrets)
+        func account(_ entry: String, _ user: String) -> OSMSavedAccount {
+            OSMSavedAccount(serverEntry: entry, serverId: "srv-\(entry.suffix(5))", serverName: "旧名", userId: user, username: user)
+        }
+        let other = account("https://b.example", "u-3")
+        let first = account("https://a.example", "u-1")
+        let active = account("https://a.example", "u-2")
+        try await store.save(account: other, token: "t-3")
+        try await store.save(account: first, token: "t-1", password: "test-pw", savePassword: true)
+        try await store.save(account: active, token: "t-2")
+
+        let old = try #require(await store.savedServers().first { $0.serverEntry == "https://a.example" })
+        let new = OSMSavedServer(serverEntry: "https://a.example:8443/", serverId: old.serverId, serverName: "新名")
+        try await store.updateServer(old, to: new)
+
+        #expect(Set(await store.savedServers().map(\.serverEntry)) == ["https://a.example:8443", "https://b.example"])
+        let restored = await store.activeAccount()
+        #expect(restored?.account.id == "https://a.example:8443::u-2")
+        #expect(restored?.account.serverName == "新名")
+        #expect(restored?.token == "t-2")
+        #expect(await store.token(for: first.moved(to: new)) == "t-1")
+        #expect(await store.rememberedPassword(for: first.moved(to: new)) == "test-pw")
+        #expect(await store.token(for: first) == nil)
+        #expect(await store.token(for: other) == "t-3")
+        #expect(await store.lastServerEntry() == "https://a.example:8443")
+
+        let renamed = OSMSavedServer(serverEntry: new.serverEntry, serverId: new.serverId, serverName: "再改")
+        try await store.updateServer(new, to: renamed)
+        #expect(await store.activeAccount()?.token == "t-2")
+        #expect(await store.activeAccount()?.account.serverName == "再改")
+    }
+
     @Test("Partitions search history, library sort, audio track lock, and skip mode by server and user")
     func scopedPreferencesIsolation() async {
         let suiteName = "osm.tests.prefs.\(UUID().uuidString)"
@@ -780,8 +867,14 @@ struct OSMCoreTests {
         #expect(status(&button, 1099, .showButton) == .hidden)
         #expect(status(&button, 1100, .showButton) == .counting(100))
         #expect(status(&button, 1200, .showButton) == .counting(0))
+        #expect(status(&button, 1145, .showButton) == .counting(55))
         button.cancel()
         #expect(status(&button, 1150, .showButton) == .hidden)
+        #expect(button.isCancelled)
+        // Credits the server moves to a later point do not bring it back.
+        let later = OSMSkipRegion(kind: .credits, label: "片尾", start: 1170, end: 1200)
+        #expect(status(&button, 1160, .showButton, tail: later) == .hidden)
+        #expect(status(&button, 1170, .showButton, tail: later) == .hidden)
         #expect(button.isCancelled)
         // Going back before the credits offers it again.
         #expect(status(&button, 900, .showButton) == .hidden)
@@ -807,6 +900,55 @@ struct OSMCoreTests {
         #expect(status(&disabled, 1150, .disabled) == .hidden)
         #expect(status(&disabled, 1190, .disabled) == .counting(10))
         #expect(disabled.update(position: 0, duration: 0, tail: nil, skipMode: .showButton) == .hidden)
+    }
+
+    @Test("Auto-skip leaves a part once, even if the server corrects it later")
+    func autoSkipHistory() {
+        func ad(_ start: Double, _ end: Double) -> OSMSkipRegion {
+            OSMSkipRegion(kind: .commercial, label: "广告", start: start, end: end)
+        }
+        var history = OSMAutoSkipHistory()
+        func skips(_ region: OSMSkipRegion, at position: Double) -> Bool { history.shouldSkip(region, at: position) }
+        #expect(skips(ad(100, 130), at: 100))
+        // Going back into it, with the same or with slightly different borders.
+        #expect(!skips(ad(100, 130), at: 110))
+        #expect(!skips(ad(98.5, 131), at: 98.5))
+        #expect(!skips(ad(98.5, 131), at: 130.4))
+        // Found meanwhile: a commercial right behind it, which makes one region of both, and one elsewhere.
+        #expect(skips(ad(100, 160), at: 130))
+        #expect(skips(ad(600, 630), at: 615))
+        #expect(!skips(ad(600, 630), at: 600))
+        #expect(skips(OSMSkipRegion(kind: .intro, label: "片头", start: 100, end: 130), at: 100))
+    }
+
+    @Test("Each subtitle has its own saved delay, and none without a key from the server")
+    func subtitleOffsets() throws {
+        func source(_ id: String, second: String = "外挂", key: String = "b") throws -> OSMMediaSource {
+            try JSONDecoder().decode(OSMMediaSource.self, from: Data("""
+            {"Id":"\(id)","MediaStreams":[
+              {"Index":2,"Type":"Subtitle","DisplayTitle":"内嵌","SubtitleOffsetKey":"a","SubtitleOffsetMs":500},
+              {"Index":3,"Type":"Subtitle","DisplayTitle":"\(second)","IsExternal":true,"SubtitleOffsetKey":"\(key)"},
+              {"Index":4,"Type":"Subtitle","DisplayTitle":"旧服务器"}],
+             "SubtitleTranslation":{"Key":"t","SubtitleOffsetKey":"c","SubtitleOffsetMs":-300}}
+            """.utf8))
+        }
+        let old = try source("v1")
+        var offsets = OSMSubtitleOffsets(source: old)
+        #expect(offsets.milliseconds(for: .stream(index: 2)) == 500)
+        #expect(offsets.milliseconds(for: .stream(index: 3)) == 0)
+        #expect(offsets.milliseconds(for: .translation) == -300)
+        #expect(offsets.key(for: .stream(index: 4)) == nil)
+        #expect(offsets.key(for: .off) == nil)
+
+        offsets.update(["b": 200, "other": 900])
+        #expect(offsets.milliseconds(for: .stream(index: 2)) == 500)
+        #expect(offsets.milliseconds(for: .stream(index: 3)) == 200)
+
+        // Changed file, same subtitle: the new key counts. Another subtitle under the same number: none does.
+        #expect(OSMSubtitleOffsets(source: try source("v1", key: "b2"), replacing: old).key(for: .stream(index: 3)) == "b2")
+        let replaced = OSMSubtitleOffsets(source: try source("v1", second: "另一条", key: "x"), replacing: old)
+        #expect(replaced.key(for: .stream(index: 3)) == nil)
+        #expect(replaced.key(for: .stream(index: 2)) == "a")
     }
 
     @Test("Side double taps seek and accumulate, middle double tap toggles playback")
@@ -864,6 +1006,24 @@ struct OSMCoreTests {
         // A very wide film needs more than the usual maximum to fill a portrait screen.
         let wide = OSMVideoZoomGeometry(container: CGSize(width: 400, height: 900), video: CGSize(width: 2390, height: 1000))
         #expect(wide.maximumScale == wide.fillScale && wide.fillScale > 5)
+    }
+
+    @Test("Bars inside a 16:9 video leave the screen until its 2.4:1 picture is as wide as the screen")
+    func videoZoomBlackBars() {
+        let video = CGSize(width: 1920, height: 1080)
+        let landscape = OSMVideoZoomGeometry(container: CGSize(width: 874, height: 402), video: video, pictureHeight: 800.0 / 1080)
+        let rest = landscape.restScale
+        let rect = landscape.pictureRect(offset: landscape.offset(center: CGPoint(x: 0.5, y: 0.5), scale: rest), scale: rest)
+        #expect(abs(rect.minX) < 0.01 && abs(rect.width - 874) < 0.01 && abs(rect.midY - 201) < 0.01)
+        #expect(landscape.settledScale(1) == rest)
+        // Filling covers the screen with picture, not with bars, and moving does not reach the bars either.
+        let fill = landscape.fillScale
+        #expect(abs(fill * landscape.fitted.height * 800 / 1080 - 402) < 0.01)
+        let top = landscape.pictureRect(offset: landscape.offset(center: .zero, scale: fill), scale: fill)
+        #expect(abs(top.minY + top.height * 140 / 1080) < 0.01)
+
+        // Upright the picture is as wide as the screen already.
+        #expect(OSMVideoZoomGeometry(container: CGSize(width: 402, height: 874), video: video, pictureHeight: 800.0 / 1080).restScale == 1)
     }
 
     @Test("Buttons sit below the subtitles where they fit and above them otherwise")
@@ -1052,22 +1212,38 @@ struct OSMDanmakuTests {
         #expect(await store.danmakuSettings() == OSMDanmakuSettings())
         #expect(await store.danmakuSwitch() == OSMDanmakuSwitch(isOn: false, isSynced: true))
     }
+
+    @Test("Settings saved before the accent color option existed are kept")
+    func olderSettings() throws {
+        let old = Data(#"{"fontSize":22,"opacity":0.6,"density":0.4,"area":0.25,"speed":1.5}"#.utf8)
+        var expected = OSMDanmakuSettings()
+        expected.fontSize = 22
+        expected.opacity = 0.6
+        expected.density = 0.4
+        expected.area = 0.25
+        expected.speed = 1.5
+        #expect(try JSONDecoder().decode(OSMDanmakuSettings.self, from: old) == expected)
+        expected.usesThemeColor = true
+        #expect(try JSONDecoder().decode(OSMDanmakuSettings.self, from: JSONEncoder().encode(expected)) == expected)
+    }
 }
 
 /// Serialized with nothing else touching `MockAPIURLProtocol`, so its shared handler stays deterministic.
 @Suite("OSMAPIClient Browsing Endpoints", .serialized)
 struct OSMAPIClientBrowsingTests {
-    private func makeClient() -> OSMAPIClient {
+    private func makeClient(
+        serverEntry: String = "http://127.0.0.1:8096", address: String? = nil
+    ) -> OSMAPIClient {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockAPIURLProtocol.self]
         return OSMAPIClient(
-            serverEntry: "http://127.0.0.1:8096",
+            serverEntry: serverEntry,
             identity: OSMClientIdentity(deviceId: "d", deviceName: "iPhone"),
             accessToken: "tok",
             userId: "u-1",
             session: URLSession(configuration: config),
             routeResolver: OSMServerRouteResolver { entry in
-                OSMProbedInstance(address: entry, serverId: "srv-1", serverName: "OSM")
+                OSMProbedInstance(address: address ?? entry, serverId: "srv-1", serverName: "OSM")
             }
         )
     }
@@ -1089,6 +1265,469 @@ struct OSMAPIClientBrowsingTests {
 
         MockAPIURLProtocol.respond(503, #"{"detail":"x"}"#)
         await #expect(throws: OSMAPIError.self) { _ = try await client.fetchPlaybackTarget(seriesId: "item-1") }
+    }
+
+    // MARK: Episode pages
+
+    /// Episodes `numbers` of a season of `total` as the server pages them.
+    private static func episodes(
+        _ numbers: ClosedRange<Int>, of total: Int, season: Int = 4, watched: Set<Int> = [], missing: Set<Int> = []
+    ) -> (Int, String) {
+        let items = numbers.map {
+            #"{"Id":"item-\#(season)-\#($0)","Type":"Episode","IndexNumber":\#($0),"IsMissing":\#(missing.contains($0)),"#
+                + #""UserData":{"Played":\#(watched.contains($0))}}"#
+        }
+        return (200, #"{"Items":[\#(items.joined(separator: ","))],"TotalRecordCount":\#(total),"StartIndex":\#(numbers.lowerBound - 1),"NextStartIndex":\#(numbers.upperBound)}"#)
+    }
+
+    private static func query(_ request: URLRequest) -> [String: String] {
+        let items = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+        return Dictionary(items.map { ($0.name, $0.value ?? "") }) { $1 }
+    }
+
+    @Test("A long season opens at the episode to continue with, and both neighbours can be loaded")
+    func longSeason() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond([Self.episodes(351...390, of: 520)])
+        var page = try await client.fetchOpeningEpisodes(seriesId: "item-1", seasonId: "item-4", anchorId: "item-4-351")
+        #expect(MockAPIURLProtocol.requests.count == 1)
+        let first = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(first.url?.path == "/api/tv/Shows/item-1/EpisodePage")
+        #expect(Self.query(first)["AnchorId"] == "item-4-351")
+        #expect(Self.query(first)["SeasonId"] == "item-4")
+        #expect(Self.query(first)["Limit"] == "40")
+        #expect(Self.query(first)["StartIndex"] == nil)
+        #expect((page.start, page.end, page.total) == (350, 390, 520))
+        #expect(page.hasEarlier && page.hasLater)
+
+        MockAPIURLProtocol.respond([Self.episodes(311...350, of: 520), Self.episodes(391...430, of: 520)])
+        page.add(try await client.fetchEpisodePage(seriesId: "item-1", seasonId: "item-4", startIndex: 310))
+        page.add(try await client.fetchEpisodePage(seriesId: "item-1", seasonId: "item-4", startIndex: page.end))
+        #expect(MockAPIURLProtocol.requests.map { Self.query($0)["StartIndex"] } == ["310", "390"])
+        #expect(page.items.compactMap(\.indexNumber) == Array(311...430))
+
+        // The same part again, in steps the server allows.
+        MockAPIURLProtocol.respond([Self.episodes(311...390, of: 520, watched: [351]), Self.episodes(391...430, of: 520)])
+        let latest = try await client.refetchEpisodes(page, seriesId: "item-1", seasonId: "item-4")
+        #expect(MockAPIURLProtocol.requests.map { Self.query($0)["Limit"] } == ["80", "40"])
+        #expect((latest.start, latest.end) == (310, 430))
+        #expect(latest.items.first { $0.indexNumber == 351 }?.userData?.played == true)
+    }
+
+    @Test("Short seasons come whole; without an anchor the first unwatched episode decides")
+    func openingEpisodes() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond([Self.episodes(8...12, of: 12), Self.episodes(1...7, of: 12)])
+        let short = try await client.fetchOpeningEpisodes(seriesId: "item-1", seasonId: "item-4", anchorId: "item-4-8")
+        #expect(short.items.compactMap(\.indexNumber) == Array(1...12))
+        #expect(!short.hasEarlier && !short.hasLater)
+
+        MockAPIURLProtocol.respond([
+            Self.episodes(1...40, of: 200, watched: Set(1...40)),
+            Self.episodes(41...120, of: 200, watched: Set(41...60), missing: [61])
+        ])
+        let unwatched = try await client.fetchOpeningEpisodes(seriesId: "item-1", seasonId: "item-4", anchorId: nil)
+        #expect(unwatched.start == 40)
+        #expect(unwatched.firstUnwatched?.indexNumber == 62)
+
+        MockAPIURLProtocol.respond([
+            Self.episodes(1...40, of: 60, watched: Set(1...40)), Self.episodes(41...60, of: 60, watched: Set(41...60))
+        ])
+        #expect(try await client.fetchOpeningEpisodes(seriesId: "item-1", seasonId: "item-4", anchorId: nil).start == 0)
+    }
+
+    @Test("Servers without episode pages hand out the whole season")
+    func episodePageFallback() async throws {
+        let client = makeClient()
+        let whole = #"{"Items":[{"Id":"a","Type":"Episode"},{"Id":"b","Type":"Episode"}],"TotalRecordCount":2,"StartIndex":0}"#
+        MockAPIURLProtocol.respond([(404, "{}"), (200, whole)])
+        let page = try await client.fetchOpeningEpisodes(seriesId: "item-1", seasonId: "item-4", anchorId: "b")
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Shows/item-1/Episodes")
+        #expect(page.items.map(\.id) == ["a", "b"])
+        #expect(!page.hasEarlier && !page.hasLater)
+
+        let episode = try JSONDecoder().decode(OSMMediaItem.self, from: Data(
+            #"{"Id":"b","Type":"Episode","SeriesId":"item-1","SeasonId":"item-4"}"#.utf8
+        ))
+        MockAPIURLProtocol.respond([(404, "{}"), (200, whole)])
+        #expect(try await client.fetchPreviousEpisode(of: episode)?.id == "a")
+
+        MockAPIURLProtocol.respond([(503, "{}")])
+        await #expect(throws: OSMAPIError.self) {
+            _ = try await client.fetchEpisodePage(seriesId: "item-1", seasonId: "item-4")
+        }
+    }
+
+    @Test("The previous episode skips placeholders and continues in the season before")
+    func previousEpisode() async throws {
+        let client = makeClient()
+        func episode(_ number: Int) throws -> OSMMediaItem {
+            try JSONDecoder().decode(OSMMediaItem.self, from: Data(
+                #"{"Id":"item-4-\#(number)","Type":"Episode","SeriesId":"item-1","SeasonId":"item-4","IndexNumber":\#(number),"ParentIndexNumber":2}"#.utf8
+            ))
+        }
+        MockAPIURLProtocol.respond([Self.episodes(351...351, of: 520), Self.episodes(341...350, of: 520, missing: [350])])
+        #expect(try await client.fetchPreviousEpisode(of: episode(351))?.indexNumber == 349)
+        #expect(MockAPIURLProtocol.requests.map { Self.query($0)["Limit"] } == ["1", "10"])
+
+        let seasons = #"{"Items":[{"Id":"item-2","Type":"Season","IndexNumber":0},{"Id":"item-3","Type":"Season","IndexNumber":1},{"Id":"item-4","Type":"Season","IndexNumber":2}]}"#
+        MockAPIURLProtocol.respond([
+            Self.episodes(1...1, of: 520), (200, seasons), Self.episodes(1...1, of: 12, season: 3),
+            Self.episodes(3...12, of: 12, season: 3, missing: [11, 12])
+        ])
+        #expect(try await client.fetchPreviousEpisode(of: episode(1))?.id == "item-3-10")
+        #expect(MockAPIURLProtocol.lastRequest.map(Self.query)?["SeasonId"] == "item-3")
+    }
+
+    @Test("Live chapters are asked for by revision")
+    func liveChapters() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"Revision":3,"Changed":true,"Chapters":[{"MarkerType":"CommercialStart","StartPositionTicks":600000000},{"MarkerType":"CommercialEnd","StartPositionTicks":900000000}]}"#)
+        let live = try await client.fetchLiveChapters(itemId: "item-7", mediaSourceId: "version-8", revision: 2)
+        let request = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(request.url?.path == "/api/tv/Items/item-7/LiveChapters")
+        #expect(Self.query(request) == ["MediaSourceId": "version-8", "rev": "2", "wait": "0"])
+        #expect(live.revision == 3 && live.isChanged)
+        #expect(OSMChapterLayout.resolve(chapters: live.chapters ?? [], duration: 1200).commercials.map(\.start) == [60])
+
+        MockAPIURLProtocol.respond(200, #"{"Revision":3,"Changed":false}"#)
+        #expect(try await client.fetchLiveChapters(itemId: "item-7", mediaSourceId: "version-8", revision: 3).chapters == nil)
+    }
+
+    @Test("A subtitle delay is saved under its key, with the translation it was meant for")
+    func subtitleOffsetRequests() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"SubtitleKey":"k","OffsetMs":500}"#)
+        try await client.saveSubtitleOffset(
+            itemId: "item-7", mediaSourceId: "version-8", subtitleKey: "k", milliseconds: 500, translationKey: nil
+        )
+        let save = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(save.httpMethod == "POST")
+        #expect(save.url?.path == "/api/tv/Items/item-7/version-8/SubtitleOffsets")
+        #expect(save.url?.query == nil)
+        #expect(MockAPIURLProtocol.json(of: save) == ["SubtitleKey": "k", "OffsetMs": 500])
+
+        MockAPIURLProtocol.respond(200, #"{"Offsets":{"k":500,"l":0}}"#)
+        let offsets = try await client.fetchSubtitleOffsets(itemId: "item-7", mediaSourceId: "version-8", translationKey: "t")
+        #expect(offsets == ["k": 500, "l": 0])
+        #expect(MockAPIURLProtocol.lastRequest.map(Self.query) == ["TranslationKey": "t"])
+
+        MockAPIURLProtocol.respond(409, #"{"detail":"字幕已变化，请重新选择字幕"}"#)
+        await #expect(throws: OSMAPIError.httpError(statusCode: 409, message: "字幕已变化，请重新选择字幕")) {
+            try await client.saveSubtitleOffset(
+                itemId: "item-7", mediaSourceId: "version-8", subtitleKey: "k", milliseconds: 0, translationKey: nil
+            )
+        }
+    }
+
+    @Test("Photo counts of all libraries come from one request, including empty ones")
+    func photoLibraryCounts() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"items":[{"id":7,"name":"家庭照片","count":321},{"id":9,"name":"空","count":0}],"total":2}"#)
+        #expect(try await client.fetchPhotoLibraryCounts() == ["library-7": 321, "library-9": 0])
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Users/u-1/Photos/Libraries")
+    }
+
+    private static func preferences(revision: Int, skipMode: Int = 0, audio: String = "null") -> String {
+        """
+        {"revision":\(revision),"skip_mode":\(skipMode),"show_home_libraries":true,"home_carousel":false,"card_size":3,
+         "theme_color":"#2dd4bf","glass_opacity":42,"pinned_main_menu":["home"],
+         "playback_preferences":{"preferences":{"audio_lang_priority":\(audio),"subtitle_priority":null},
+          "global_preferences":{"audio_lang_priority":["chi","original","eng"],"subtitle_priority":["effect","chs"]},
+          "hide_watched_latest":true,"show_placeholder_items":false,"show_total_episode_count":false}}
+        """
+    }
+
+    @Test("Preferences come from the account, and what is not set personally from the server-wide setting")
+    func clientPreferences() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, Self.preferences(revision: 4, skipMode: 1))
+        let preferences = try await client.fetchClientPreferences()
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Users/Me/ClientPreferences")
+        #expect(preferences.skipMode == .autoSkip)
+        #expect(preferences.homeCarousel == false)
+        #expect(preferences.cardSize == .large)
+        #expect(preferences.playback.hideWatchedLatest)
+        #expect(preferences.playback.audioPriority.isEmpty)
+        #expect(OSMTrackPreference.audio.summary(
+            personal: preferences.playback.audioPriority, global: preferences.playback.globalAudioPriority
+        ) == "国语 → 原语言 → 英语 · 全局")
+    }
+
+    @Test("Saving a preference sends back everything else and starts over when another client was faster")
+    func savesClientPreference() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond([
+            (200, Self.preferences(revision: 4)),
+            (409, #"{"detail":"偏好已在其他设备更新"}"#),
+            (200, Self.preferences(revision: 5)),
+            (200, Self.preferences(revision: 6, skipMode: 2))
+        ])
+        let saved = try await client.savePreference(.skipMode(.disabled))
+        #expect(saved.skipMode == .disabled)
+        let requests = MockAPIURLProtocol.requests
+        #expect(requests.map(\.httpMethod) == ["GET", "PUT", "GET", "PUT"])
+        let body = try #require(MockAPIURLProtocol.json(of: requests[3]))
+        #expect(body["revision"] as? Int == 5)
+        #expect(body["skip_mode"] as? Int == 2)
+        #expect(body["glass_opacity"] as? Int == 42)
+        #expect(body["pinned_main_menu"] as? [String] == ["home"])
+        #expect(body["home_carousel"] as? Bool == false)
+
+        MockAPIURLProtocol.respond([(200, Self.preferences(revision: 1)), (409, #"{"detail":"冲突"}"#)])
+        await #expect(throws: OSMAPIError.self) { _ = try await client.savePreference(.cardSize(.tiny)) }
+    }
+
+    @Test("Track priorities are saved on their own, and an empty one follows the server again")
+    func savesTrackPriority() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond([(200, "{}"), (200, Self.preferences(revision: 1, audio: #"["jpn"]"#))])
+        let saved = try await client.savePreference(.audioPriority(["jpn"]))
+        #expect(saved.playback.audioPriority == ["jpn"])
+        let request = try #require(MockAPIURLProtocol.requests.first)
+        #expect(request.url?.path == "/api/tv/Users/Me/PlaybackPreferences")
+        #expect(MockAPIURLProtocol.json(of: request) == ["audio_lang_priority": ["jpn"]])
+
+        MockAPIURLProtocol.respond([(200, "{}"), (200, Self.preferences(revision: 1))])
+        _ = try await client.savePreference(.subtitlePriority([]))
+        let reset = try #require(MockAPIURLProtocol.requests.first)
+        #expect(MockAPIURLProtocol.json(of: reset) == ["subtitle_priority": NSNull()])
+    }
+
+    @Test("Locked preferences survive a relaunch and go along with media requests only")
+    func lockedPreferences() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, Self.preferences(revision: 1, skipMode: 2, audio: #"["jpn"]"#))
+        let preferences = try await client.fetchClientPreferences()
+        func header() -> String? {
+            MockAPIURLProtocol.lastRequest?.value(forHTTPHeaderField: "X-ETKN-Locked-Preferences")
+        }
+        #expect(header() == nil)
+
+        let suite = "osm-lock-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let scope = OSMPreferenceScope(serverId: "srv", serverEntry: "", userId: "u-1")
+        await OSMPlaybackPreferencesStore(suiteName: suite).setLockedPreferences(preferences, scope: scope)
+        let store = OSMPlaybackPreferencesStore(suiteName: suite)
+        let locked = await store.lockedPreferences(scope: scope)
+        #expect(locked == preferences)
+        let other = OSMPreferenceScope(serverId: "srv", serverEntry: "", userId: "u-2")
+        #expect(await store.lockedPreferences(scope: other) == nil)
+
+        await client.lockPreferences(locked)
+        _ = try await client.fetchClientPreferences()
+        let sent = try #require(header())
+        let values = try #require(try JSONSerialization.jsonObject(with: Data(sent.utf8)) as? NSDictionary)
+        #expect(values == [
+            "audio_lang_priority": ["jpn"], "subtitle_priority": ["effect", "chs"], "hide_watched_latest": true
+        ])
+        MockAPIURLProtocol.respond(200, #"{"libraries":[]}"#)
+        _ = try await client.fetchResumeLibraries()
+        #expect(header() == nil)
+
+        await client.lockPreferences(nil)
+        await store.setLockedPreferences(nil, scope: scope)
+        #expect(await store.lockedPreferences(scope: scope) == nil)
+        MockAPIURLProtocol.respond(200, Self.preferences(revision: 1))
+        _ = try await client.fetchClientPreferences()
+        #expect(header() == nil)
+    }
+
+    @Test("Home events arrive as the server sends them, with keepalives in between")
+    func homeEventStream() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockAPIURLProtocol.self]
+        let stream = OSMHomeEventsStream(api: makeClient(), session: URLSession(configuration: config))
+        MockAPIURLProtocol.respond(200, """
+        event: home\ndata: {"revision":"1"}\n\n: keepalive\n\nevent: home\r\ndata: {"revision":"2"}\r\n\r\n\
+        event: auth-expired\ndata: {}\n\n
+        """)
+        var events: [OSMHomeEvent] = []
+        for await event in stream.events() { events.append(event) }
+        #expect(events == [.home(revision: "1"), .home(revision: "2"), .authExpired])
+    }
+
+    @Test("Ingest updates continue after the last cursor and start without one")
+    func ingestUpdates() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"Items":[],"Cursor":"2026-12-23T01:02:03+00:00|7","Initial":true,"HasMore":false}"#)
+        let first = try await client.fetchIngestUpdates(after: nil)
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Users/u-1/IngestUpdates")
+        #expect(MockAPIURLProtocol.lastRequest.map(Self.query) == [:])
+        _ = try await client.fetchIngestUpdates(after: first.cursor)
+        #expect(MockAPIURLProtocol.lastRequest.map(Self.query) == ["After": "2026-12-23T01:02:03+00:00|7"])
+        // A bare plus would reach the server as a space and make the cursor invalid.
+        #expect(MockAPIURLProtocol.lastRequest?.url?.absoluteString.contains("+") == false)
+    }
+
+    @Test("Getting a resource is never sent twice, unless the server could not be reached at all")
+    func acquireIsSentOnce() async throws {
+        let movie = OSMDiscoveryItem(tmdbId: "603", kind: .movie, title: "黑客帝国")
+        // Reached by another address than the one entered, which other requests are then sent to again.
+        let client = makeClient(serverEntry: "https://nas.example.com", address: "https://10.0.0.9:8096")
+        await client.updateSession(accessToken: "tok", userId: "u-1", serverId: "srv-1")
+        MockAPIURLProtocol.respond(200, #"{"items":[{"slug":"a","title":"A"}]}"#)
+        let resource = try #require(try await client.fetchResources(from: .re0, for: movie, season: nil).resources.first)
+
+        MockAPIURLProtocol.respond([(URLError.timedOut.rawValue, ""), (202, #"{"workflow_run_id":5,"created":true}"#)])
+        await #expect(throws: OSMAPIError.self) { _ = try await client.acquire(resource, for: movie, season: nil) }
+        #expect(MockAPIURLProtocol.requests.count == 1)
+        let request = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(request.url?.host == "10.0.0.9")
+        #expect(request.url?.path == "/api/tv/discover/re0-resources/acquire")
+        #expect(Self.query(request) == ["TmdbId": "603", "MediaType": "movie"])
+
+        MockAPIURLProtocol.respond([
+            (URLError.cannotConnectToHost.rawValue, ""), (202, #"{"workflow_run_id":5,"created":true}"#)
+        ])
+        _ = try await client.acquire(resource, for: movie, season: nil)
+        #expect(MockAPIURLProtocol.requests.count == 2)
+
+        MockAPIURLProtocol.respond(403, #"{"detail":"会员已过期"}"#)
+        await #expect(throws: OSMAPIError.self) { _ = try await client.acquire(resource, for: movie, season: nil) }
+    }
+
+    @Test("A stop the server could not be told is delivered later, unless the item was played elsewhere since")
+    func unsentStop() async throws {
+        let client = makeClient()
+        let payload = OSMPlaybackReportPayload(
+            itemId: "item-7", mediaSourceId: "file-1", playSessionId: "p", positionSeconds: 754.5, isPaused: true
+        )
+        MockAPIURLProtocol.respond(URLError.notConnectedToInternet.rawValue, "")
+        #expect(await !client.reportPlaybackStopped(payload))
+        MockAPIURLProtocol.respond(502, "")
+        #expect(await !client.reportPlaybackStopped(payload))
+        // Asking again would not change this answer.
+        MockAPIURLProtocol.respond(404, "")
+        #expect(await client.reportPlaybackStopped(payload))
+
+        let date = try #require(ISO8601DateFormatter().date(from: "2026-12-24T10:00:00Z"))
+        let stop = OSMUnsentStop(payload: payload, date: date)
+        #expect(stop.resumeSeconds == 754.5)
+
+        MockAPIURLProtocol.respond(URLError.cannotConnectToHost.rawValue, "")
+        #expect(await !client.deliver(stop))
+
+        // The last progress report of the same playback is about as old as the stop.
+        MockAPIURLProtocol.respond([(200, #"{"UserData":{"LastPlayedDate":"2026-12-24T18:00:30.123456789+08:00"}}"#), (204, "")])
+        #expect(await client.deliver(stop))
+        #expect(MockAPIURLProtocol.requests.count == 2)
+        let report = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(report.url?.path.hasSuffix("/Sessions/Playing/Stopped") == true)
+        #expect(MockAPIURLProtocol.json(of: report)?["PositionTicks"] as? Int == 7_545_000_000)
+
+        MockAPIURLProtocol.respond(200, #"{"UserData":{"LastPlayedDate":"2026-12-24T11:00:00Z"}}"#)
+        #expect(await client.deliver(stop))
+        #expect(MockAPIURLProtocol.requests.count == 1)
+
+        let suiteName = "osm.tests.stops.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let store = OSMPlaybackPreferencesStore(suiteName: suiteName)
+        let scope = OSMPreferenceScope(serverId: "s", serverEntry: "", userId: "u")
+        await store.setUnsentStops(["item-7": stop], scope: scope)
+        #expect(await store.unsentStops(scope: scope)["item-7"]?.resumeSeconds == 754.5)
+        #expect(await store.unsentStops(scope: OSMPreferenceScope(serverId: "s", serverEntry: "", userId: "other")).isEmpty)
+    }
+
+    @Test("Titles missing from the library tell their status apart from their name")
+    func placeholderStatus() throws {
+        let json = #"{"Id":"virtual-collection-3-603","Name":"黑客帝国 · 待订阅","SubscriptionStatus":"待订阅","IsVirtualItem":true,"Type":"Movie"}"#
+        let item = try JSONDecoder().decode(OSMMediaItem.self, from: Data(json.utf8))
+        #expect(item.name == "黑客帝国")
+        #expect(item.subscriptionStatus == "待订阅")
+        #expect(!item.isPlayable)
+        #expect(try JSONDecoder().decode(OSMMediaItem.self, from: JSONEncoder().encode(item)) == item)
+    }
+
+    @Test("Deleting a version never deletes the whole item, and is not sent twice")
+    func deletesOnce() async throws {
+        let client = makeClient(serverEntry: "https://nas.example.com", address: "https://10.0.0.9:8096")
+        await client.updateSession(accessToken: "tok", userId: "u-1", serverId: "srv-1")
+        MockAPIURLProtocol.respond(204, "")
+        try await client.deleteItem(itemId: "item-5", sourceId: "version-7")
+        #expect(MockAPIURLProtocol.lastRequest?.httpMethod == "DELETE")
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Items/item-5/Versions/7")
+
+        MockAPIURLProtocol.respond([(204, "")])
+        await #expect(throws: OSMAPIError.self) { try await client.deleteItem(itemId: "item-5", sourceId: "other") }
+        #expect(MockAPIURLProtocol.requests.isEmpty)
+
+        MockAPIURLProtocol.respond([(URLError.timedOut.rawValue, ""), (204, "")])
+        await #expect(throws: OSMAPIError.self) { try await client.deleteItem(itemId: "item-5") }
+        #expect(MockAPIURLProtocol.requests.map { $0.url?.path } == ["/api/tv/Items/item-5"])
+    }
+
+    @Test("A refresh says what to look up and which run to follow")
+    func refreshesMetadata() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(202, #"{"submitted":true,"RefreshRunId":41,"downstream_run_id":41}"#)
+        let result = try await client.refreshMetadata(itemId: "item-5", action: .images)
+        #expect(result.runId == 41)
+        #expect(MockAPIURLProtocol.lastRequest.map(Self.query) == ["Action": "replace_images"])
+        MockAPIURLProtocol.respond(200, #"{"RefreshRunId":41,"status":"partial","finished":true}"#)
+        #expect(try await client.fetchRefreshStatus(itemId: "item-5", runId: 41).status == "partial")
+        MockAPIURLProtocol.respond(200, #"{"submitted":false,"reason":"task_already_running","downstream_run_id":7}"#)
+        #expect(try await client.refreshMetadata(itemId: "item-5", action: .missing).runId == nil)
+    }
+
+    @Test("Hiding a library from Continue Watching keeps the others hidden")
+    func resumeLibraries() async throws {
+        let client = makeClient()
+        let before = #"{"libraries":[{"id":1,"name":"电影","hidden":true},{"id":2,"name":"综艺","hidden":false}]}"#
+        let after = #"{"libraries":[{"id":1,"name":"电影","hidden":true},{"id":2,"name":"综艺","hidden":true}]}"#
+        MockAPIURLProtocol.respond([(200, before), (200, after)])
+        #expect(try await client.setResumeLibrary(id: 2, hidden: true).allSatisfy(\.hidden))
+        let request = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(request.httpMethod == "PUT")
+        #expect(MockAPIURLProtocol.json(of: request) == ["hidden_library_ids": [1, 2]])
+    }
+
+    @Test("A picked quality asks for that size and bitrate, a failed original for the server's own choice")
+    func transcodeRequest() async throws {
+        #expect(OSMPlaybackQuality.all.map(\.label) == [
+            "自动", "原画", "4K · 80 Mbps", "4K · 40 Mbps", "1080p · 20 Mbps", "1080p · 12 Mbps", "1080p · 8 Mbps",
+            "1080p · 4 Mbps", "720p · 2 Mbps", "720p · 1 Mbps"
+        ])
+        let client = makeClient()
+        func request(_ quality: OSMPlaybackQuality) -> OSMTranscodeRequest {
+            OSMTranscodeRequest(
+                mediaSourceId: "version-7", playSessionId: "p-1", quality: quality, positionSeconds: 90,
+                audioStreamIndex: 2, embeddedSubtitleIndex: nil
+            )
+        }
+        MockAPIURLProtocol.respond(200, #"""
+        {"SessionId":"ab12","DirectStreamUrl":"/api/tv/Transcodes/ab12/master.m3u8?X-Emby-Token=tok","Method":"QSV","MediaSource":{}}
+        """#)
+        let answer = try await client.requestTranscode(itemId: "item-9", request: request(OSMPlaybackQuality.all[6]))
+        #expect(answer.sessionId == "ab12")
+        #expect(answer.directStreamUrl == "/api/tv/Transcodes/ab12/master.m3u8?X-Emby-Token=tok")
+        let sent = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(sent.url?.path == "/api/tv/Items/item-9/Transcode")
+        #expect(MockAPIURLProtocol.json(of: sent) == [
+            "MediaSourceId": "version-7", "PlaySessionId": "p-1", "Reason": "user_bitrate",
+            "Bitrate": 8_000_000, "MaxWidth": 1920, "MaxHeight": 1080, "PositionTicks": 900_000_000,
+            "AudioStreamIndex": 2, "SubtitleIndex": -1,
+            "H264": [["Width": 3840, "Height": 2160, "FrameRate": 60]]
+        ])
+
+        MockAPIURLProtocol.respond(200, #"{"DirectPlay":true,"AssistanceAllowed":false}"#)
+        let refused = try await client.requestTranscode(itemId: "item-9", request: request(.auto))
+        #expect(refused.directStreamUrl == nil)
+        #expect(refused.assistanceAllowed == false)
+        let fallback = try #require(MockAPIURLProtocol.lastRequest.flatMap(MockAPIURLProtocol.json))
+        #expect(fallback["Reason"] as? String == "decoder_error")
+        #expect(fallback["Bitrate"] as? Int == 0)
+    }
+
+    @Test("Lyrics are requested in the way that lets the server search for missing ones")
+    func musicLyrics() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"text":"[00:01.00]一","source":"downloaded"}"#)
+        #expect(try await client.fetchMusicLyrics(itemId: "item-3", mediaSourceId: "version-4").text == "[00:01.00]一")
+        let request = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(request.httpMethod == "POST")
+        #expect(request.url?.path == "/api/tv/Music/item-3/Lyrics")
+        #expect(request.url?.query == "MediaSourceId=version-4")
     }
 
     @Test("Library filters are combined into one request and leave out what is not set")
@@ -1251,6 +1890,12 @@ struct OSMAPIClientBrowsingTests {
         #expect(previews.frame(at: 10)?.index == 1)
         #expect(previews.frame(at: 999)?.index == 2)
 
+        MockAPIURLProtocol.respond(200, "jpeg")
+        let picture = try await client.fetchPreviewThumbnail(itemId: "item-1", mediaSourceId: "version-1", frame: previews.frames[2])
+        #expect(picture == Data("jpeg".utf8))
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Items/item-1/PreviewThumbnails/2")
+        #expect(MockAPIURLProtocol.lastRequest?.url?.query == "MediaSourceId=version-1&tag=h-2")
+
         MockAPIURLProtocol.respond(204, "")
         #expect(try await client.fetchPreviewThumbnails(itemId: "item-1", mediaSourceId: "version-1") == nil)
 
@@ -1293,15 +1938,33 @@ struct OSMAPIClientBrowsingTests {
 
 private final class MockAPIURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var reply: (Int, String) = (200, "")
-    nonisolated(unsafe) private static var recorded: URLRequest?
+    /// The last one stays for all further requests. A negative status is a `URLError` code.
+    nonisolated(unsafe) private static var replies: [(Int, String)] = [(200, "")]
+    nonisolated(unsafe) private static var recorded: [URLRequest] = []
 
     static func respond(_ status: Int, _ body: String) {
-        lock.withLock { reply = (status, body) }
+        respond([(status, body)])
     }
 
-    static var lastRequest: URLRequest? {
-        lock.withLock { recorded }
+    static func respond(_ sequence: [(Int, String)]) {
+        lock.withLock {
+            replies = sequence
+            recorded = []
+        }
+    }
+
+    static var requests: [URLRequest] { lock.withLock { recorded } }
+    static var lastRequest: URLRequest? { requests.last }
+
+    /// The JSON object a request was sent with, which arrives here as a stream.
+    static func json(of request: URLRequest) -> NSDictionary? {
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { data.append(buffer, count: count) }
+        return (try? JSONSerialization.jsonObject(with: data)) as? NSDictionary
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -1309,8 +1972,12 @@ private final class MockAPIURLProtocol: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         let (status, body) = Self.lock.withLock {
-            Self.recorded = request
-            return Self.reply
+            Self.recorded.append(request)
+            return Self.replies.count > 1 ? Self.replies.removeFirst() : Self.replies[0]
+        }
+        guard status > 0 else {
+            client?.urlProtocol(self, didFailWithError: URLError(URLError.Code(rawValue: status)))
+            return
         }
         guard let url = request.url,
               let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else { return }
@@ -1429,5 +2096,58 @@ private final class MockRedirectURLProtocol: URLProtocol, @unchecked Sendable {
         cancelLock.lock()
         isStopped = true
         cancelLock.unlock()
+    }
+}
+
+@Suite("LAN discovery")
+struct OSMLanDiscoveryTests {
+    private static func ip(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) -> UInt32 { a << 24 | b << 16 | c << 8 | d }
+
+    @Test("Asks the neighbours of a private address only")
+    func hosts() {
+        let home = OSMLanDiscovery.hosts(around: Self.ip(192, 168, 1, 20), prefix: 24)
+        #expect(home.count == 254)
+        #expect(home.first == "192.168.1.1")
+        #expect(home.last == "192.168.1.254")
+        #expect(OSMLanDiscovery.hosts(around: Self.ip(10, 0, 5, 9), prefix: 8).first == "10.0.5.1")
+        #expect(OSMLanDiscovery.hosts(around: Self.ip(172, 20, 10, 2), prefix: 28).count == 14)
+        #expect(OSMLanDiscovery.hosts(around: Self.ip(8, 8, 8, 8), prefix: 24).isEmpty)
+        #expect(OSMLanDiscovery.hosts(around: Self.ip(169, 254, 3, 4), prefix: 16).isEmpty)
+        #expect(OSMLanDiscovery.hosts(around: Self.ip(192, 168, 1, 20), prefix: 32).isEmpty)
+    }
+
+    @Test("Finds each server once at its media port and nothing else")
+    func servers() async {
+        func info(_ id: String) -> String { #"{"Id":"\#(id)","ServerName":"\#(id)","ProductName":"ETKN","TvApiVersion":1}"# }
+        let answers = [
+            // On the default port and behind its admin page.
+            "http://10.0.0.1:8097/api/health": #"{"status":"ok"}"#,
+            "http://10.0.0.1:8097/api/tv/System/Info/Public": info("one"),
+            "http://10.0.0.1:5257/api/health": #"{"status":"ok"}"#,
+            "http://10.0.0.1:5257/api/tv/System/Info/Public": info("one"),
+            "http://10.0.0.1:5257/api/system/tv-discovery": #"{"ProductName":"ETKN","MediaServerAddress":"","MediaServerPort":8097,"ApiPort":5257}"#,
+            // Media service on another port, known to the admin page only.
+            "http://10.0.0.2:5257/api/health": #"{"status":"ok"}"#,
+            "http://10.0.0.2:5257/api/tv/System/Info/Public": info("two"),
+            "http://10.0.0.2:5257/api/system/tv-discovery": #"{"ProductName":"ETKN","MediaServerAddress":"http://10.0.0.2:18097","MediaServerPort":8096,"ApiPort":8096}"#,
+            "http://10.0.0.2:18097/api/health": #"{"status":"ok"}"#,
+            "http://10.0.0.2:18097/api/tv/System/Info/Public": info("two"),
+            // Another product, and one whose media port belongs to a different server.
+            "http://10.0.0.3:8096/api/health": "Healthy",
+            "http://10.0.0.4:5257/api/health": #"{"status":"ok"}"#,
+            "http://10.0.0.4:5257/api/tv/System/Info/Public": info("four"),
+            "http://10.0.0.4:5257/api/system/tv-discovery": #"{"MediaServerAddress":"http://10.0.0.4:9000"}"#,
+            "http://10.0.0.4:9000/api/health": #"{"status":"ok"}"#,
+            "http://10.0.0.4:9000/api/tv/System/Info/Public": info("five"),
+        ]
+        var found: [OSMDiscoveredServer] = []
+        await OSMLanDiscovery.search((1...60).map { "10.0.0.\($0)" }, read: { url in
+            guard let answer = answers[url] else { throw URLError(.cannotConnectToHost) }
+            return Data(answer.utf8)
+        }, found: { found.append($0) })
+        #expect(found.sorted { $0.id < $1.id } == [
+            OSMDiscoveredServer(id: "one", name: "one", address: "http://10.0.0.1:8097"),
+            OSMDiscoveredServer(id: "two", name: "two", address: "http://10.0.0.2:18097"),
+        ])
     }
 }

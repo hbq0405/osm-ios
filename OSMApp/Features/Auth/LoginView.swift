@@ -11,11 +11,7 @@ struct LoginView: View {
     var isModalSheet: Bool = false
 
     @State private var serverNameInput = ""
-    @State private var host = ""
-    @FocusState private var isHostFocused: Bool
-    @State private var path = ""
-    @State private var port = ""
-    @State private var useHTTPS = true
+    @State private var address = OSMServerAddress()
 
     @State private var username = ""
     @State private var password = ""
@@ -27,57 +23,9 @@ struct LoginView: View {
     @State private var quickLoggingAccountId: String?
     @State private var errorText: String?
 
-    private var isCleartextPublicHost: Bool {
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !useHTTPS, !trimmedHost.isEmpty else { return false }
-        let stripped = trimmedHost
-            .replacingOccurrences(of: "http://", with: "", options: .caseInsensitive)
-            .replacingOccurrences(of: "https://", with: "", options: .caseInsensitive)
-            .split(separator: "/").first.map(String.init) ?? trimmedHost
-        let hostOnly = stripped.split(separator: ":").first.map(String.init) ?? stripped
-        return !OSMURLNormalizer.isPrivateOrLocalHost(hostOnly)
-    }
-
-    /// Composes canonical server URL from `(host, path, port, useHTTPS)`.
-    private var composedServerURL: String {
-        var trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty else { return "" }
-
-        var scheme = useHTTPS ? "https" : "http"
-        if trimmedHost.lowercased().hasPrefix("https://") {
-            scheme = "https"
-            trimmedHost = String(trimmedHost.dropFirst(8))
-        } else if trimmedHost.lowercased().hasPrefix("http://") {
-            scheme = "http"
-            trimmedHost = String(trimmedHost.dropFirst(7))
-        }
-        while trimmedHost.hasSuffix("/") { trimmedHost.removeLast() }
-
-        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hostPart: String
-        if !trimmedHost.contains(":") {
-            if !trimmedPort.isEmpty {
-                hostPart = "\(trimmedHost):\(trimmedPort)"
-            } else if scheme == "http" {
-                hostPart = "\(trimmedHost):8097"
-            } else {
-                hostPart = trimmedHost
-            }
-        } else {
-            hostPart = trimmedHost
-        }
-
-        var trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedPath.isEmpty {
-            if !trimmedPath.hasPrefix("/") { trimmedPath = "/\(trimmedPath)" }
-            while trimmedPath.hasSuffix("/") { trimmedPath.removeLast() }
-        }
-        return "\(scheme)://\(hostPart)\(trimmedPath)"
-    }
-
     /// Remembered accounts matching the current composed server URL (or all remembered accounts if host is empty).
     private var matchingRememberedAccounts: [OSMSavedAccount] {
-        let normalized = OSMURLNormalizer.normalizeBaseURL(composedServerURL)
+        let normalized = OSMURLNormalizer.normalizeBaseURL(address.url)
         guard !normalized.isEmpty else { return appState.savedAccounts }
         let exact = appState.savedAccounts.filter {
             OSMURLNormalizer.normalizeBaseURL($0.serverEntry).caseInsensitiveCompare(normalized) == .orderedSame
@@ -114,7 +62,7 @@ struct LoginView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     // Section 1: Server Display Name (Optional)
                     VStack(spacing: 0) {
-                        formRow(label: "名称") {
+                        OSMFormRow(label: "名称") {
                             TextField("Name (可选)", text: $serverNameInput)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
@@ -136,7 +84,7 @@ struct LoginView: View {
                             if !appState.savedServers.isEmpty {
                                 Menu {
                                     ForEach(appState.savedServers) { server in
-                                        let selected = OSMURLNormalizer.normalizeBaseURL(composedServerURL)
+                                        let selected = OSMURLNormalizer.normalizeBaseURL(address.url)
                                             .caseInsensitiveCompare(server.serverEntry) == .orderedSame
                                         Button {
                                             applyServerURL(server.serverEntry, customName: server.serverName)
@@ -161,64 +109,12 @@ struct LoginView: View {
                             }
                         }
 
-                        VStack(spacing: 0) {
-                            formRow(label: "主机") {
-                                TextField("Host (必填)", text: $host)
-                                    .keyboardType(.URL)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .foregroundStyle(OSMTheme.textPrimary)
-                                    .focused($isHostFocused)
-                                    .onChange(of: isHostFocused) { _, focused in
-                                        // Not while typing: the address would be split before it is complete.
-                                        if !focused { splitFullURLIfNeeded(host) }
-                                    }
-                            }
-
-                            rowDivider
-
-                            formRow(label: "路径") {
-                                TextField("Path (可选)", text: $path)
-                                    .keyboardType(.URL)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .foregroundStyle(OSMTheme.textPrimary)
-                            }
-
-                            rowDivider
-
-                            formRow(label: "端口") {
-                                TextField(useHTTPS ? "443 (默认)" : "8097 (默认)", text: $port)
-                                    .keyboardType(.numberPad)
-                                    .foregroundStyle(OSMTheme.textPrimary)
-                            }
-
-                            rowDivider
-
-                            HStack {
-                                Text("HTTPS")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(OSMTheme.textPrimary)
-                                Spacer()
-                                Toggle("", isOn: $useHTTPS)
-                                    .labelsHidden()
-                                    .tint(appState.accentColor)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                        }
-                        .osmGlassCard(cornerRadius: 16)
-
-                        if !useHTTPS {
-                            Label(
-                                isCleartextPublicHost
-                                    ? "警告：正在使用明文 HTTP 连接非局域网地址，密码与登录令牌将明文传输，建议开启 HTTPS。"
-                                    : "当前使用明文 HTTP 连接（凭证明文传输），请仅在受信任的局域网内使用。",
-                                systemImage: isCleartextPublicHost ? "exclamationmark.shield.fill" : "lock.open.fill"
-                            )
-                            .font(.caption2)
-                            .foregroundStyle(isCleartextPublicHost ? OSMTheme.crimson : OSMTheme.amber)
-                            .padding(.horizontal, 4)
+                        OSMServerAddressFields(address: $address) {
+                            // Those typed or filled in belong to another server.
+                            serverNameInput = ""
+                            username = ""
+                            password = ""
+                            errorText = nil
                         }
                     }
 
@@ -230,16 +126,16 @@ struct LoginView: View {
                             .padding(.leading, 4)
 
                         VStack(spacing: 0) {
-                            formRow(label: "用户") {
+                            OSMFormRow(label: "用户") {
                                 TextField("Username (必填)", text: $username)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .foregroundStyle(OSMTheme.textPrimary)
                             }
 
-                            rowDivider
+                            OSMFormRowDivider()
 
-                            formRow(label: "密码") {
+                            OSMFormRow(label: "密码") {
                                 HStack(spacing: 8) {
                                     Group {
                                         if showPassword {
@@ -264,7 +160,7 @@ struct LoginView: View {
                                 }
                             }
 
-                            rowDivider
+                            OSMFormRowDivider()
 
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -287,7 +183,7 @@ struct LoginView: View {
                             .padding(.vertical, 10)
 
                             if keepSignedIn {
-                                rowDivider
+                                OSMFormRowDivider()
 
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -335,7 +231,7 @@ struct LoginView: View {
                         .padding(.vertical, 14)
                         .background(appState.accentColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                    .disabled(isLoading || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isLoading || address.isEmpty || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     Text("支持局域网直连、反代路径及 Cloudflare HTTPS 动态端口，也可直接在「主机」中粘贴完整网址自动拆分。")
                         .font(.caption2)
@@ -401,7 +297,7 @@ struct LoginView: View {
                     $0.serverEntry.caseInsensitiveCompare(OSMURLNormalizer.normalizeBaseURL(initialServerURL)) == .orderedSame
                 }
                 applyServerURL(initialServerURL, customName: matched?.serverName ?? "")
-            } else if host.isEmpty && !appState.lastServerEntry.isEmpty {
+            } else if address.host.isEmpty && !appState.lastServerEntry.isEmpty {
                 let matched = appState.savedServers.first {
                     $0.serverEntry.caseInsensitiveCompare(OSMURLNormalizer.normalizeBaseURL(appState.lastServerEntry)) == .orderedSame
                 }
@@ -421,84 +317,23 @@ struct LoginView: View {
                     Button("保存") {
                         Task { await submitLogin() }
                     }
-                    .disabled(isLoading || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isLoading || address.isEmpty || username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
     }
 
-    private var rowDivider: some View {
-        Divider()
-            .overlay(OSMTheme.hairline)
-            .padding(.leading, 16)
-    }
-
-    private func formRow<Content: View>(label: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(spacing: 12) {
-            Text(label)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(OSMTheme.textPrimary)
-                .frame(width: 58, alignment: .leading)
-            content()
-                .font(.subheadline)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-    }
-
     private func applyServerURL(_ raw: String, customName: String? = nil) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            if let customName { serverNameInput = customName }
-            host = ""
-            path = ""
-            port = ""
-            useHTTPS = true
-            return
-        }
-        let normalized = OSMURLNormalizer.normalizeBaseURL(trimmed)
-        if let comps = URLComponents(string: normalized), let parsedHost = comps.host, !parsedHost.isEmpty {
-            let isHTTPS = comps.scheme?.lowercased() == "https"
-            useHTTPS = isHTTPS
-            host = parsedHost
-            if let parsedPort = comps.port {
-                port = String(parsedPort)
-            } else {
-                port = isHTTPS ? "" : "80"
-            }
-            let cleanPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            path = cleanPath.isEmpty ? "" : "/\(cleanPath)"
-        } else {
-            host = trimmed
-        }
+        address = OSMServerAddress(url: raw)
         if let customName {
             serverNameInput = customName
         }
     }
 
-    /// If Host holds a full URL like `https://example.com:16065/osm`, auto-split it cleanly.
-    private func splitFullURLIfNeeded(_ value: String) {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.contains("://"),
-              let comps = URLComponents(string: trimmed),
-              let parsedHost = comps.host, !parsedHost.isEmpty else {
-            return
-        }
-        useHTTPS = comps.scheme?.lowercased() == "https"
-        if let parsedPort = comps.port {
-            port = String(parsedPort)
-        }
-        let cleanPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !cleanPath.isEmpty {
-            path = "/\(cleanPath)"
-        }
-        host = parsedHost
-    }
-
     private func submitLogin() async {
         errorText = nil
-        splitFullURLIfNeeded(host)
-        let targetURL = composedServerURL
+        address.splitFullURLIfNeeded()
+        let targetURL = address.url
         guard !targetURL.isEmpty else {
             errorText = "请输入服务器主机地址"
             return

@@ -49,7 +49,7 @@ public enum OSMSubtitleChoice: Sendable, Codable, Equatable {
     case track(language: String?, label: String)
 }
 
-public enum OSMSubtitleSelection: Sendable, Equatable {
+public enum OSMSubtitleSelection: Sendable, Hashable {
     case off
     case translation
     case stream(index: Int)
@@ -79,6 +79,82 @@ public extension OSMMediaSource {
     }
 }
 
+// MARK: - Subtitle delay
+
+/// The saved delays of one version's subtitles. They belong to the version on the server, for all users and devices.
+public struct OSMSubtitleOffsets: Sendable, Equatable {
+    /// What the server accepts.
+    public static let range = -600_000...600_000
+
+    private var keys: [OSMSubtitleSelection: String] = [:]
+    private var saved: [String: Int] = [:]
+
+    public init() {}
+
+    public init(source: OSMMediaSource) {
+        for stream in source.subtitleStreams {
+            set(stream.subtitleOffsetKey, stream.subtitleOffsetMs, for: .stream(index: stream.index))
+        }
+        if let plan = source.subtitleTranslation {
+            set(plan.subtitleOffsetKey, plan.subtitleOffsetMs, for: .translation)
+        }
+    }
+
+    private mutating func set(_ key: String?, _ milliseconds: Int?, for subtitle: OSMSubtitleSelection) {
+        guard let key, !key.isEmpty else { return }
+        keys[subtitle] = key
+        saved[key] = milliseconds ?? 0
+    }
+
+    public var isEmpty: Bool { keys.isEmpty }
+
+    /// `nil` where the server cannot store a delay.
+    public func key(for subtitle: OSMSubtitleSelection) -> String? { keys[subtitle] }
+
+    public func milliseconds(for subtitle: OSMSubtitleSelection) -> Int {
+        keys[subtitle].flatMap { saved[$0] } ?? 0
+    }
+
+    /// Takes over what the server has for the subtitles known here.
+    public mutating func update(_ latest: [String: Int]) {
+        saved.merge(latest.filter { saved[$0.key] != nil }) { $1 }
+    }
+
+    /// Those of a newer description of the same version, leaving out subtitles that are not what they were in `old`.
+    public init(source: OSMMediaSource, replacing old: OSMMediaSource) {
+        self.init(source: source)
+        for stream in source.subtitleStreams where !old.subtitleStreams.contains(where: {
+            $0.index == stream.index && $0.isExternal == stream.isExternal && $0.formattedLabel == stream.formattedLabel
+        }) {
+            keys[.stream(index: stream.index)] = nil
+        }
+        if source.subtitleTranslation?.key != old.subtitleTranslation?.key { keys[.translation] = nil }
+    }
+}
+
+// MARK: - Auto-skip
+
+/// Which parts auto-skip has already left, so that going back into one plays it. They are told apart by time: the
+/// server may still correct or extend a region while the video plays.
+public struct OSMAutoSkipHistory: Sendable, Equatable {
+    private static let tolerance: TimeInterval = 5
+
+    private var skipped: [OSMSkipRegion] = []
+
+    public init() {}
+
+    /// Whether to skip the rest of `region`, which counts as skipped from then on.
+    public mutating func shouldSkip(_ region: OSMSkipRegion, at position: TimeInterval) -> Bool {
+        let isKnown = skipped.contains {
+            $0.kind == region.kind && position >= $0.start - Self.tolerance
+                && (position < $0.end || region.end - $0.end < Self.tolerance)
+        }
+        guard !isKnown else { return false }
+        skipped.append(region)
+        return true
+    }
+}
+
 // MARK: - Up next
 
 /// Decides when the "next episode" countdown shows and when it moves on by itself. Works in media time,
@@ -96,12 +172,14 @@ public struct OSMUpNextCountdown: Sendable, Equatable {
     /// Shown this long before the end when there is no credits marker.
     static let fallbackWindow: TimeInterval = 15
 
-    public private(set) var isCancelled = false
+    public var isCancelled: Bool { cancelledAt != nil }
+    private var cancelledAt: TimeInterval?
+    private var position: TimeInterval = 0
     private var creditsEntry: TimeInterval?
 
     public init() {}
 
-    public mutating func cancel() { isCancelled = true }
+    public mutating func cancel() { cancelledAt = position }
 
     /// Restarts the auto-skip delay, so that seeking inside the credits never moves on immediately.
     public mutating func didSeek() { creditsEntry = nil }
@@ -113,10 +191,12 @@ public struct OSMUpNextCountdown: Sendable, Equatable {
         skipMode: OSMSkipMode
     ) -> Status {
         guard duration > 0 else { return .hidden }
+        self.position = position
         let credits = skipMode == .disabled ? nil : tail
         let windowStart = min(credits?.start ?? duration, max(duration / 2, duration - Self.fallbackWindow))
         guard position >= windowStart else {
-            isCancelled = false
+            // Not if it is the credits that have moved, see `OSMLiveChapters`.
+            if let cancelledAt, position < cancelledAt { self.cancelledAt = nil }
             creditsEntry = nil
             return .hidden
         }
@@ -208,10 +288,13 @@ public struct OSMSubtitleStrip: Sendable, Equatable {
 /// offsets into the container scaled up by the same factor.
 public struct OSMVideoZoomGeometry: Sendable, Equatable {
     public let container: CGSize
-    /// The picture at scale 1.
+    /// The video at scale 1.
     public let fitted: CGRect
+    /// The video without the black bars it contains above and below its picture, at scale 1.
+    private let picture: CGRect
 
-    public init(container: CGSize, video: CGSize) {
+    /// - Parameter pictureHeight: Share of the video's height that is picture, the rest being bars of equal height.
+    public init(container: CGSize, video: CGSize, pictureHeight: CGFloat = 1) {
         self.container = container
         let video = video.width > 0 && video.height > 0 ? video : CGSize(width: 16, height: 9)
         let scale = max(0, min(container.width / video.width, container.height / video.height))
@@ -220,12 +303,19 @@ public struct OSMVideoZoomGeometry: Sendable, Equatable {
             x: (container.width - size.width) / 2, y: (container.height - size.height) / 2,
             width: size.width, height: size.height
         )
+        picture = fitted.insetBy(dx: 0, dy: size.height * (1 - pictureHeight) / 2)
+    }
+
+    /// The scale at which the whole picture is as large as possible. Above 1 only if bars leave the screen for that.
+    public var restScale: CGFloat {
+        guard picture.width > 0, picture.height > 0 else { return 1 }
+        return max(1, min(container.width / picture.width, container.height / picture.height))
     }
 
     /// The scale at which the picture just covers the container.
     public var fillScale: CGFloat {
-        guard fitted.width > 0, fitted.height > 0 else { return 1 }
-        return max(1, container.width / fitted.width, container.height / fitted.height)
+        guard picture.width > 0, picture.height > 0 else { return 1 }
+        return max(1, container.width / picture.width, container.height / picture.height)
     }
 
     public var maximumScale: CGFloat { max(5, fillScale) }
@@ -234,8 +324,8 @@ public struct OSMVideoZoomGeometry: Sendable, Equatable {
     /// axis the picture does not cover has no room at all, which keeps it centred.
     public func inset(scale: CGFloat) -> CGSize {
         CGSize(
-            width: -min(fitted.minX * scale, container.width * (scale - 1) / 2),
-            height: -min(fitted.minY * scale, container.height * (scale - 1) / 2)
+            width: -min(picture.minX * scale, container.width * (scale - 1) / 2),
+            height: -min(picture.minY * scale, container.height * (scale - 1) / 2)
         )
     }
 
@@ -269,7 +359,7 @@ public struct OSMVideoZoomGeometry: Sendable, Equatable {
 
     /// Where a pinch settles: close to the original size or to filling the screen counts as meant.
     public func settledScale(_ scale: CGFloat) -> CGFloat {
-        if scale < 1.04 { return 1 }
+        if scale < restScale * 1.04 { return restScale }
         if abs(scale / fillScale - 1) < 0.05 { return fillScale }
         return min(scale, maximumScale)
     }
