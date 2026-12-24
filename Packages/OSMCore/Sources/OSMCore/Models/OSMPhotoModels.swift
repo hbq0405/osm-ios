@@ -306,29 +306,6 @@ public struct OSMPhotoPlacesResponse: Sendable, Codable {
     }
 }
 
-/// Whether the server has the model for restoring photos, and what the account may do.
-public struct OSMPhotoEnhanceStatus: Sendable, Decodable, Equatable {
-    public let isUpscaleModelReady: Bool
-    public let upscaleModelBytes: Int
-    public let canInstallModels: Bool
-    public let canSaveCopy: Bool
-
-    private enum CodingKeys: String, CodingKey {
-        case isUpscaleModelReady = "sr_ready"
-        case upscaleModelBytes = "sr_bytes"
-        case canInstallModels = "can_download"
-        case canSaveCopy = "can_save_copy"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        isUpscaleModelReady = try c.decodeIfPresent(Bool.self, forKey: .isUpscaleModelReady) ?? false
-        upscaleModelBytes = try c.decodeIfPresent(Int.self, forKey: .upscaleModelBytes) ?? 0
-        canInstallModels = try c.decodeIfPresent(Bool.self, forKey: .canInstallModels) ?? false
-        canSaveCopy = try c.decodeIfPresent(Bool.self, forKey: .canSaveCopy) ?? false
-    }
-}
-
 public enum OSMPhotoImageSize: String, Sendable {
     case small
     case preview

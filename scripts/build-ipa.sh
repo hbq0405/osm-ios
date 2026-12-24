@@ -64,7 +64,6 @@ echo "==> 工具链信息：$(xcodebuild -version | tr '\n' ' ') | xcodegen $(xc
 
 echo "==> [1/4] 生成 Xcode 工程 (project.yml -> OSM.xcodeproj) 并安装锁定依赖"
 cd "$IOS_ROOT"
-"$SCRIPT_DIR/fetch-onnxruntime.sh"
 xcodegen generate
 
 PIN_SOURCE="$IOS_ROOT/Packages/OSMPlayer/Package.resolved"

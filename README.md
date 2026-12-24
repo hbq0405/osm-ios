@@ -47,11 +47,9 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
 ├── Packages/
 │   ├── OSMCore/                 # 纯 Swift 网络、协议模型、Keychain、SSE、路由与单元测试
 │   ├── OSMDesignSystem/         # 翡翠玻璃主题色板、海报/续播/Bento 组件
-│   ├── OSMPhotoAI/              # 照片 AI 画质修复（ONNX Runtime，在设备上运行）
 │   └── OSMPlayer/               # AetherEngine 硬解后端、弹幕、字幕层、实时翻译与锁文件
 ├── OSMApp/                      # SwiftUI 主应用（首页、媒体库、音乐、照片、详情、播放器、管理）
 ├── scripts/
-│   ├── fetch-onnxruntime.sh     # 下载并校验 ONNX Runtime（约 184 MB，不入库，编译前必须有）
 │   └── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）
 └── .github/workflows/ci.yml     # 单元测试、脚本校验、iOS Release Archive 验收与发布 CI
 ```
@@ -71,7 +69,6 @@ cd Packages/OSMCore && swift test
 
 ### 生成 Xcode 工程并调试
 ```bash
-./scripts/fetch-onnxruntime.sh
 xcodegen generate
 mkdir -p OSM.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
 cp Packages/OSMPlayer/Package.resolved OSM.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved

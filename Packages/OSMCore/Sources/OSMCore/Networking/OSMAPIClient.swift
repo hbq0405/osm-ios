@@ -760,38 +760,6 @@ public actor OSMAPIClient {
         try await request(method: "GET", path: "\(encodedUserPath)/Photos/\(photoId)")
     }
 
-    /// The file as it is in the library.
-    public func fetchPhotoFile(photoId: Int) async throws -> Data {
-        try await sendRaw(
-            method: "GET", path: "\(encodedUserPath)/Photos/\(photoId)/Image",
-            query: [URLQueryItem(name: "size", value: OSMPhotoImageSize.original.rawValue)], bodyData: nil, authenticated: true
-        )
-    }
-
-    public func fetchPhotoEnhanceStatus() async throws -> OSMPhotoEnhanceStatus {
-        try await request(method: "GET", path: "\(encodedUserPath)/Photos/Enhance/Status")
-    }
-
-    /// The super-resolution model, about 5 MB.
-    public func fetchPhotoUpscaleModel() async throws -> Data {
-        try await sendRaw(method: "GET", path: "\(encodedUserPath)/Photos/Enhance/Models/sr", query: [], bodyData: nil, authenticated: true)
-    }
-
-    /// Has the server get that model from the internet. Answered once it is there. Only for administrators.
-    public func installPhotoUpscaleModel() async throws -> OSMPhotoEnhanceStatus {
-        try await request(method: "POST", path: "\(encodedUserPath)/Photos/Enhance/Download", body: ["component": "enhance_sr"])
-    }
-
-    /// Adds a JPEG to the library beside the photo it was made from, which is not touched. Returns the name of the new file.
-    public func saveEnhancedCopy(photoId: Int, jpeg: Data) async throws -> String? {
-        struct Copy: Decodable { let filename: String? }
-        let data = try await sendRaw(
-            method: "POST", path: "\(encodedUserPath)/Photos/\(photoId)/EnhancedCopy", query: [],
-            bodyData: jpeg, contentType: "image/jpeg", authenticated: true
-        )
-        return (try? decoder.decode(Copy.self, from: data))?.filename
-    }
-
     public func fetchPhotoTimeline(libraryId: Int?) async throws -> OSMPhotoTimelineResponse {
         var query: [URLQueryItem] = []
         if let libraryId {
@@ -1370,7 +1338,6 @@ public actor OSMAPIClient {
         path: String,
         query: [URLQueryItem],
         bodyData: Data?,
-        contentType: String = "application/json",
         authenticated: Bool,
         isRetryAfterRouteRefresh: Bool = false
     ) async throws -> Data {
@@ -1395,10 +1362,8 @@ public actor OSMAPIClient {
         } else if path.contains("/Music/VideoSync/") {
             // Answered once the server has compared the two files.
             req.timeoutInterval = 90
-        } else if path.hasSuffix("/FolderCover") || path.hasSuffix("/EnhancedCopy") {
+        } else if path.hasSuffix("/FolderCover") {
             req.timeoutInterval = 180
-        } else if path.hasSuffix("/Photos/Enhance/Download") {
-            req.timeoutInterval = 300
         } else if path.hasSuffix("/SubtitleTranslation") {
             req.timeoutInterval = 15
         } else {
@@ -1406,7 +1371,7 @@ public actor OSMAPIClient {
         }
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if bodyData != nil {
-            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = bodyData
         }
         for (k, v) in identity.headers(token: authenticated ? accessToken : nil) {
@@ -1436,7 +1401,6 @@ public actor OSMAPIClient {
                         path: path,
                         query: query,
                         bodyData: bodyData,
-                        contentType: contentType,
                         authenticated: authenticated,
                         isRetryAfterRouteRefresh: true
                     )
@@ -1460,8 +1424,8 @@ public actor OSMAPIClient {
             // If dynamic Cloudflare port changed, invalidate and retry once. A cancelled request says nothing about the route.
             if !isRetryAfterRouteRefresh && base != serverEntry && !Task.isCancelled {
                 await routeResolver.invalidate(entry: serverEntry, failedTarget: base, force: true)
-                // The server may be getting, saving or deleting it already, only its answer was lost.
-                let isSentOnce = path.hasSuffix("-resources/acquire") || path.hasSuffix("/EnhancedCopy") || (method == "DELETE" && path.hasPrefix("/api/tv/Items/"))
+                // The server may be getting or deleting it already, only its answer was lost.
+                let isSentOnce = path.hasSuffix("-resources/acquire") || (method == "DELETE" && path.hasPrefix("/api/tv/Items/"))
                 if isSentOnce, (error as? URLError)?.code != .cannotConnectToHost {
                     throw OSMAPIError.transportError(error.localizedDescription)
                 }
@@ -1470,7 +1434,6 @@ public actor OSMAPIClient {
                     path: path,
                     query: query,
                     bodyData: bodyData,
-                    contentType: contentType,
                     authenticated: authenticated,
                     isRetryAfterRouteRefresh: true
                 )

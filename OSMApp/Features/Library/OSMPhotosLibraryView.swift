@@ -736,7 +736,6 @@ struct OSMPhotoAssetLightboxView: View {
     @State private var chromeVisible = true
     @State private var useOriginal = false
     @State private var showsSlideshow = false
-    @State private var enhancedPhoto: OSMPhotoAsset?
     @State private var showInfoSheet = false
     @State private var detail: OSMPhotoDetailResponse?
     @State private var isLoadingDetail = false
@@ -822,17 +821,6 @@ struct OSMPhotoAssetLightboxView: View {
                         .accessibilityLabel("从这张开始播放幻灯片")
 
                         Button {
-                            enhancedPhoto = currentPhoto
-                        } label: {
-                            Image(systemName: "wand.and.stars")
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 38, height: 38)
-                                .osmGlassPill()
-                        }
-                        .accessibilityLabel("AI 画质修复")
-
-                        Button {
                             useOriginal.toggle()
                         } label: {
                             Text(useOriginal ? "原图" : "预览")
@@ -912,10 +900,6 @@ struct OSMPhotoAssetLightboxView: View {
                 if photos.contains(where: { $0.id == photoId }) { selectedId = photoId }
             }
             .environment(appState)
-        }
-        .fullScreenCover(item: $enhancedPhoto) { photo in
-            OSMPhotoEnhanceView(photo: photo, api: appState.api)
-                .environment(appState)
         }
         .onChange(of: selectedId) { _, newId in
             detailTask?.cancel()

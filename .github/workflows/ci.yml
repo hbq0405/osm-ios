@@ -28,7 +28,6 @@ jobs:
       - name: Lint Shell Script & Info.plist
         run: |
           bash -n scripts/build-ipa.sh
-          bash -n scripts/fetch-onnxruntime.sh
           plutil -lint OSMApp/Resources/Info.plist
           git diff --check
 
