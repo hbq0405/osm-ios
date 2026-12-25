@@ -32,7 +32,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.onestopmedia.osm.ios
         PRODUCT_NAME: OSM
-        MARKETING_VERSION: "0.3.3"
+        MARKETING_VERSION: "0.3.4"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"

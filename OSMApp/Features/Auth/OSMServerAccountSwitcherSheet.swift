@@ -10,7 +10,7 @@ struct OSMServerAccountSwitcherSheet: View {
 
     @State private var switchingAccountId: String?
     @State private var errorMessage: String?
-    @State private var reauthAccount: OSMSavedAccount?
+    @State private var passwordPrompt: OSMPasswordPrompt?
     @State private var editedServer: OSMSavedServer?
 
     private var servers: [OSMSavedServer] {
@@ -22,26 +22,9 @@ struct OSMServerAccountSwitcherSheet: View {
             List {
                 if let errorMessage {
                     Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                                .font(.footnote)
-                                .foregroundStyle(OSMTheme.crimson)
-                            if let reauthAccount {
-                                Button {
-                                    let serverEntry = reauthAccount.serverEntry
-                                    let username = reauthAccount.username
-                                    dismiss()
-                                    Task { @MainActor in
-                                        try? await Task.sleep(for: .milliseconds(250))
-                                        appState.presentAddAccount(forServer: serverEntry, username: username)
-                                    }
-                                } label: {
-                                    Label("重新登录 \(reauthAccount.username)", systemImage: "key.fill")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(appState.accentColor)
-                                }
-                            }
-                        }
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(OSMTheme.crimson)
                     }
                 }
 
@@ -205,6 +188,9 @@ struct OSMServerAccountSwitcherSheet: View {
                 }
             }
             .sheet(item: $editedServer) { OSMServerEditSheet(server: $0) }
+            .osmPasswordPrompt($passwordPrompt) { account, password in
+                await switchTo(account, password: password)
+            }
             .navigationTitle("切换服务器与账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -215,19 +201,19 @@ struct OSMServerAccountSwitcherSheet: View {
         }
     }
 
-    private func switchTo(_ account: OSMSavedAccount) async {
+    private func switchTo(_ account: OSMSavedAccount, password: String? = nil) async {
         errorMessage = nil
-        reauthAccount = nil
         switchingAccountId = account.id
         defer { switchingAccountId = nil }
         do {
-            try await appState.quickLogin(account: account)
-            dismiss()
-        } catch let apiError as OSMAPIError {
-            if case .unauthorized = apiError {
-                reauthAccount = account
+            if let password {
+                try await appState.login(to: account, password: password)
+            } else {
+                try await appState.quickLogin(account: account)
             }
-            errorMessage = apiError.localizedDescription
+            dismiss()
+        } catch OSMAPIError.unauthorized(let reason) {
+            passwordPrompt = OSMPasswordPrompt(account: account, error: password == nil ? nil : reason)
         } catch {
             errorMessage = error.localizedDescription
         }

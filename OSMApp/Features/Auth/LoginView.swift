@@ -7,7 +7,6 @@ struct LoginView: View {
     @Environment(\.dismiss) private var dismiss
 
     var initialServerURL: String? = nil
-    var initialUsername: String? = nil
     var isModalSheet: Bool = false
 
     @State private var serverNameInput = ""
@@ -22,15 +21,14 @@ struct LoginView: View {
     @State private var isLoading = false
     @State private var quickLoggingAccountId: String?
     @State private var errorText: String?
+    @State private var passwordPrompt: OSMPasswordPrompt?
 
-    /// Remembered accounts matching the current composed server URL (or all remembered accounts if host is empty).
+    /// Remembered accounts of the server whose address is entered.
     private var matchingRememberedAccounts: [OSMSavedAccount] {
         let normalized = OSMURLNormalizer.normalizeBaseURL(address.url)
-        guard !normalized.isEmpty else { return appState.savedAccounts }
-        let exact = appState.savedAccounts.filter {
-            OSMURLNormalizer.normalizeBaseURL($0.serverEntry).caseInsensitiveCompare(normalized) == .orderedSame
+        return appState.savedAccounts.filter {
+            $0.serverEntry.caseInsensitiveCompare(normalized) == .orderedSame
         }
-        return exact.isEmpty ? appState.savedAccounts : exact
     }
 
     var body: some View {
@@ -58,6 +56,52 @@ struct LoginView: View {
                         .foregroundStyle(OSMTheme.textSecondary)
                 }
                 .padding(.top, isModalSheet ? 16 : 32)
+
+                // Saved accounts, above the form: tap one to sign in, with its password where that is not saved
+                if !matchingRememberedAccounts.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("已保存的账号 · 点击登录")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(OSMTheme.textSecondary.opacity(0.8))
+
+                        FlowWrapHStack(spacing: 8) {
+                            ForEach(matchingRememberedAccounts) { account in
+                                let busy = quickLoggingAccountId == account.id
+                                Button {
+                                    Task { await submitQuickLogin(account) }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if busy {
+                                            ProgressView()
+                                                .controlSize(.mini)
+                                                .tint(appState.accentColor)
+                                        } else {
+                                            Image(systemName: "person.crop.circle.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(appState.accentColor)
+                                        }
+                                        Text(account.username)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(OSMTheme.textPrimary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .osmGlassPill()
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isLoading)
+                                .contextMenu {
+                                    Button(role: .destructive) {
+                                        Task { await appState.forgetAccount(account) }
+                                    } label: {
+                                        Label("忘记此账号", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 460)
+                }
 
                 VStack(alignment: .leading, spacing: 18) {
                     // Section 1: Server Display Name (Optional)
@@ -246,53 +290,6 @@ struct LoginView: View {
                         .padding(.horizontal, 4)
                 }
                 .frame(maxWidth: 460)
-
-                // Subtle Remembered Account Chips Below Form (tap username to re-enter directly)
-                if !matchingRememberedAccounts.isEmpty {
-                    VStack(spacing: 8) {
-                        Text("已记住账号 · 点击快速进入")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(OSMTheme.textSecondary.opacity(0.8))
-
-                        FlowWrapHStack(spacing: 8) {
-                            ForEach(matchingRememberedAccounts) { account in
-                                let busy = quickLoggingAccountId == account.id
-                                Button {
-                                    Task { await submitQuickLogin(account) }
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        if busy {
-                                            ProgressView()
-                                                .controlSize(.mini)
-                                                .tint(appState.accentColor)
-                                        } else {
-                                            Image(systemName: "person.crop.circle.fill")
-                                                .font(.caption)
-                                                .foregroundStyle(appState.accentColor)
-                                        }
-                                        Text(account.username)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(OSMTheme.textPrimary)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .osmGlassPill()
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(isLoading)
-                                .contextMenu {
-                                    Button(role: .destructive) {
-                                        Task { await appState.forgetAccount(account) }
-                                    } label: {
-                                        Label("忘记此账号", systemImage: "trash")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .frame(maxWidth: 460)
-                    .padding(.top, -4)
-                }
             }
             .padding(.horizontal, 18)
             .padding(.bottom, 40)
@@ -312,8 +309,11 @@ struct LoginView: View {
             }
             keepSignedIn = appState.rememberAccountDefault
             savePassword = keepSignedIn && appState.savePasswordDefault
-            username = initialUsername ?? ""
+            username = ""
             password = ""
+        }
+        .osmPasswordPrompt($passwordPrompt) { account, password in
+            await submitQuickLogin(account, password: password)
         }
         .toolbar {
             if isModalSheet {
@@ -363,7 +363,7 @@ struct LoginView: View {
         }
     }
 
-    private func submitQuickLogin(_ account: OSMSavedAccount) async {
+    private func submitQuickLogin(_ account: OSMSavedAccount, password: String? = nil) async {
         errorText = nil
         isLoading = true
         quickLoggingAccountId = account.id
@@ -372,15 +372,14 @@ struct LoginView: View {
             quickLoggingAccountId = nil
         }
         do {
-            try await appState.quickLogin(account: account)
-            if isModalSheet { dismiss() }
-        } catch let apiError as OSMAPIError {
-            if case .unauthorized = apiError {
-                applyServerURL(account.serverEntry, customName: account.serverName)
-                username = account.username
-                password = ""
+            if let password {
+                try await appState.login(to: account, password: password)
+            } else {
+                try await appState.quickLogin(account: account)
             }
-            errorText = apiError.localizedDescription
+            if isModalSheet { dismiss() }
+        } catch OSMAPIError.unauthorized(let reason) {
+            passwordPrompt = OSMPasswordPrompt(account: account, error: password == nil ? nil : reason)
         } catch {
             errorText = error.localizedDescription
         }
@@ -440,6 +439,45 @@ private struct FlowWrapHStack: Layout {
                 x += size.width + spacing
             }
             y += rowHeight + spacing
+        }
+    }
+}
+
+/// Asks for the password of a saved account.
+struct OSMPasswordPrompt {
+    let account: OSMSavedAccount
+    /// Why the previous password was not accepted.
+    var error: String?
+}
+
+extension View {
+    func osmPasswordPrompt(
+        _ prompt: Binding<OSMPasswordPrompt?>, login: @escaping (OSMSavedAccount, String) async -> Void
+    ) -> some View {
+        modifier(OSMPasswordPromptModifier(prompt: prompt, login: login))
+    }
+}
+
+private struct OSMPasswordPromptModifier: ViewModifier {
+    @Binding var prompt: OSMPasswordPrompt?
+    let login: (OSMSavedAccount, String) async -> Void
+    @State private var password = ""
+
+    func body(content: Content) -> some View {
+        content.alert(
+            "登录「\(prompt?.account.username ?? "")」",
+            isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } }),
+            presenting: prompt
+        ) { prompt in
+            SecureField("密码", text: $password)
+            Button("取消", role: .cancel) { password = "" }
+            Button("登录") {
+                let entered = password
+                password = ""
+                Task { await login(prompt.account, entered) }
+            }
+        } message: { prompt in
+            Text("\(prompt.account.serverName)\n\(prompt.account.serverEntry)\n\n\(prompt.error ?? "请输入密码")")
         }
     }
 }

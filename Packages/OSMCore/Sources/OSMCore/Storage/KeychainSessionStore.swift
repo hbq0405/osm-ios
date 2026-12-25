@@ -76,8 +76,8 @@ public final class OSMKeychainStorage: OSMSecretStorage {
 ///   Raw passwords are NOT saved by default unless `savePassword == true` is explicitly opted in.
 /// - `keepSignedIn == false` (ephemeral session): persists neither token nor password nor active ID;
 ///   relaunching the app will never restore this session.
-/// - `mayKeep == false` (private accounts, and administrators unless they allow it): the same whatever has been
-///   chosen, but the server's address and the choice itself stay for the next login.
+/// - `mayKeep == false` (private accounts, and administrators unless they allow it): the account stays in the list,
+///   but neither token nor password, so it takes the password every time.
 public actor OSMSessionStore {
     private let defaultsKeyAccounts = "osm.ios.savedAccounts.v1"
     private let defaultsKeyServers = "osm.ios.savedServers.v1"
@@ -269,19 +269,21 @@ public actor OSMSessionStore {
                 serverName: account.serverName,
                 lastUsedAt: account.lastUsedAt
             ))
-        }
-        if keepSignedIn && mayKeep {
-            try secrets.save(secret: token, forKey: account.id)
-            if savePassword, let password, !password.isEmpty {
-                try secrets.save(secret: password, forKey: passwordKey(for: account.id))
+            if mayKeep {
+                try secrets.save(secret: token, forKey: account.id)
+                if savePassword, let password, !password.isEmpty {
+                    try secrets.save(secret: password, forKey: passwordKey(for: account.id))
+                } else {
+                    secrets.delete(forKey: passwordKey(for: account.id))
+                }
             } else {
-                secrets.delete(forKey: passwordKey(for: account.id))
+                clearCredentials(for: account.id)
             }
             var list = savedAccounts().filter { $0.id != account.id }
             list.insert(account, at: 0)
             let data = try JSONEncoder().encode(list)
             defaults.set(data, forKey: defaultsKeyAccounts)
-            defaults.set(account.id, forKey: defaultsKeyActive)
+            defaults.set(mayKeep ? account.id : nil, forKey: defaultsKeyActive)
         } else {
             // Ephemeral session: do not persist token, password, saved account, or active session ID.
             secrets.delete(forKey: account.id)
@@ -315,8 +317,8 @@ public actor OSMSessionStore {
         defaults.set(accountId, forKey: defaultsKeyActive)
     }
 
-    /// Clears an expired or revoked access token (e.g. after 401) without deleting the account record
-    /// so the UI can guide the user to re-authenticate cleanly.
+    /// Clears the access token when signing out or after a 401. The account and a remembered password stay
+    /// for the next login.
     public func clearToken(for accountId: String) {
         secrets.delete(forKey: accountId)
         if defaults.string(forKey: defaultsKeyActive) == accountId {
@@ -324,25 +326,15 @@ public actor OSMSessionStore {
         }
     }
 
-    /// Signs out the current session while keeping the last server address and (if the user
-    /// explicitly opted into "记住密码") preserving the account for one-tap re-login on the login page.
-    public func signOutCurrentSession(accountId: String) {
-        secrets.delete(forKey: accountId)
-        if defaults.string(forKey: defaultsKeyActive) == accountId {
-            defaults.removeObject(forKey: defaultsKeyActive)
-        }
-        // If no remembered password was saved for this account, remove it from quick-login list.
-        if secrets.load(forKey: passwordKey(for: accountId)) == nil {
-            let list = savedAccounts().filter { $0.id != accountId }
-            if let data = try? JSONEncoder().encode(list) {
-                defaults.set(data, forKey: defaultsKeyAccounts)
-            }
-        }
+    /// Leaves only the account itself, which then takes the password to sign in.
+    public func clearCredentials(for accountId: String) {
+        clearToken(for: accountId)
+        secrets.delete(forKey: passwordKey(for: accountId))
     }
 
-    /// Removes what versions up to 0.3.2 have saved of private accounts.
-    public func removePrivateAccounts() {
-        for account in savedAccounts() where account.privateAccount { remove(accountId: account.id) }
+    /// Clears what versions up to 0.3.2 have saved to sign in to private accounts.
+    public func clearPrivateCredentials() {
+        for account in savedAccounts() where account.privateAccount { clearCredentials(for: account.id) }
     }
 
     public func remove(accountId: String) {

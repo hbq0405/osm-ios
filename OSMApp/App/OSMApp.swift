@@ -92,7 +92,6 @@ struct OSMRootContainerView: View {
             NavigationStack {
                 LoginView(
                     initialServerURL: appState.addAccountModalServerURL,
-                    initialUsername: appState.addAccountModalUsername,
                     isModalSheet: true
                 )
                 .environment(appState)

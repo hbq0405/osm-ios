@@ -702,7 +702,7 @@ struct OSMCoreTests {
         #expect(await storeAfterRelaunch.token(for: account) == nil)
         #expect(await storeAfterRelaunch.savedAccounts().count == 1)
 
-        // 5. An account that may not be kept loses what has been saved of it. Server address and choices stay.
+        // 5. An account that may not be kept stays in the list without anything to sign in with.
         try await storeAfterRelaunch.save(
             account: account, token: "tok-b", password: "raw-password", keepSignedIn: true, savePassword: true
         )
@@ -710,7 +710,7 @@ struct OSMCoreTests {
             account: account, token: "tok-c", password: "raw-password", keepSignedIn: true, savePassword: true, mayKeep: false
         )
         #expect(await storeAfterRelaunch.activeAccount() == nil)
-        #expect(await storeAfterRelaunch.savedAccounts().isEmpty)
+        #expect(await storeAfterRelaunch.savedAccounts().map(\.id) == [account.id])
         #expect(await storeAfterRelaunch.token(for: account) == nil)
         #expect(await storeAfterRelaunch.rememberedPassword(for: account) == nil)
         #expect(await storeAfterRelaunch.savedServers().map(\.serverEntry) == [account.serverEntry])
@@ -719,8 +719,8 @@ struct OSMCoreTests {
         #expect(await storeAfterRelaunch.savePasswordPreference())
     }
 
-    @Test("Private accounts saved by earlier versions are removed with their credentials, others stay")
-    func removesPrivateAccounts() async throws {
+    @Test("Private accounts lose the credentials saved by earlier versions but stay in the list")
+    func clearsPrivateCredentials() async throws {
         let suiteName = "osm.tests.private.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let store = OSMSessionStore(suiteName: suiteName, secrets: InMemorySecretStorage())
@@ -734,10 +734,10 @@ struct OSMCoreTests {
         try await store.save(account: family, token: "tok-f", password: "pw-f", savePassword: true)
         try await store.save(account: hidden, token: "tok-h", password: "pw-h", savePassword: true)
 
-        await store.removePrivateAccounts()
+        await store.clearPrivateCredentials()
 
         #expect(await store.activeAccount() == nil)
-        #expect(await store.savedAccounts().map(\.userId) == ["family"])
+        #expect(Set(await store.savedAccounts().map(\.userId)) == ["family", "hidden"])
         #expect(await store.token(for: hidden) == nil)
         #expect(await store.rememberedPassword(for: hidden) == nil)
         #expect(await store.token(for: family) == "tok-f")

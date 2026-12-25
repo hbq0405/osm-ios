@@ -95,6 +95,8 @@ public struct OSMActiveSession {
     public var isEphemeral: Bool
     /// "保存管理员账号", which an administrator has on the server for all clients.
     public var remembersAdmin = false
+    /// Typed with "记住密码" on. Saved once the account may be kept.
+    var password: String?
 
     /// Private accounts, and administrators unless they allow it, enter their password every time.
     var mayBeKept: Bool {
@@ -161,7 +163,6 @@ public final class OSMAppState {
     public var musicPlayerSheetPresented = false
     public var accountSwitcherPresented = false
     public var addAccountModalServerURL: String?
-    public var addAccountModalUsername: String?
     public var addAccountSheetPresented = false
     public let musicPlayer = OSMMusicPlayerManager()
     /// Bumped after a playlist has been created, deleted or filled here.
@@ -270,7 +271,7 @@ public final class OSMAppState {
         isBootstrapping = true
         defer { isBootstrapping = false }
 
-        await sessionStore.removePrivateAccounts()
+        await sessionStore.clearPrivateCredentials()
         savedAccounts = await sessionStore.savedAccounts()
         savedServers = await sessionStore.savedServers()
         lastServerEntry = await sessionStore.lastServerEntry()
@@ -366,6 +367,7 @@ public final class OSMAppState {
             resolvedBaseURL: resolvedEndpoint,
             isEphemeral: !keepSignedIn
         )
+        newSession.password = (keepSignedIn && savePassword && !account.privateAccount) ? password : nil
         if me.policy.isAdministrator, !account.privateAccount {
             newSession.remembersAdmin = (try? await client.fetchRemembersAdmin()) ?? false
         }
@@ -382,7 +384,7 @@ public final class OSMAppState {
         try await sessionStore.save(
             account: account,
             token: auth.accessToken,
-            password: (keepSignedIn && savePassword) ? password : nil,
+            password: newSession.password,
             keepSignedIn: keepSignedIn,
             savePassword: keepSignedIn && savePassword,
             mayKeep: newSession.mayBeKept
@@ -450,6 +452,18 @@ public final class OSMAppState {
         throw OSMAPIError.unauthorized("账号「\(account.username)」未保存有效凭证，请重新输入密码登录")
     }
 
+    /// Signs in to a saved account that has nothing saved to sign in with.
+    func login(to account: OSMSavedAccount, password: String) async throws {
+        try await login(
+            serverEntry: account.serverEntry,
+            username: account.username,
+            password: password,
+            keepSignedIn: true,
+            savePassword: savePasswordDefault,
+            customServerName: account.serverName
+        )
+    }
+
     public func forgetAccount(_ account: OSMSavedAccount) async {
         await sessionStore.remove(accountId: account.id)
         savedAccounts = await sessionStore.savedAccounts()
@@ -483,6 +497,7 @@ public final class OSMAppState {
                 account: current.account.moved(to: updated), token: current.accessToken, isEphemeral: current.isEphemeral
             )
             movedSession?.remembersAdmin = current.remembersAdmin
+            movedSession?.password = current.password
         }
         guard nonce == sessionTransitionNonce else { return }
         try await sessionStore.updateServer(server, to: updated)
@@ -497,9 +512,8 @@ public final class OSMAppState {
         }
     }
 
-    public func presentAddAccount(forServer serverEntry: String? = nil, username: String? = nil) {
+    public func presentAddAccount(forServer serverEntry: String? = nil) {
         addAccountModalServerURL = serverEntry
-        addAccountModalUsername = username
         addAccountSheetPresented = true
     }
 
@@ -534,7 +548,7 @@ public final class OSMAppState {
                 lastServerEntry = prevAccount.serverEntry
                 await sessionStore.setLastServerEntry(prevAccount.serverEntry)
             }
-            await sessionStore.signOutCurrentSession(accountId: prevAccount.id)
+            await sessionStore.clearToken(for: prevAccount.id)
         }
         savedAccounts = await sessionStore.savedAccounts()
         savedServers = await sessionStore.savedServers()
@@ -1003,18 +1017,28 @@ public final class OSMAppState {
         }
         guard let leftAt else { return }
         self.leftAt = nil
-        guard let activeSession, !activeSession.mayBeKept, Date().timeIntervalSince(leftAt) > 60,
-              videoPlayback?.session.status.isPlaying != true, !musicPlayer.isPlaying else { return }
+        guard let activeSession, !activeSession.mayBeKept else { return }
+        guard Date().timeIntervalSince(leftAt) > 60,
+              videoPlayback?.session.status.isPlaying != true, !musicPlayer.isPlaying else {
+            Task { await refreshRemembersAdmin() }
+            return
+        }
         dismissSheets()
         Task { await logoutCurrent() }
     }
 
-    /// Reads "保存管理员账号" again. Switched off elsewhere, the account is no longer kept here either.
+    /// Reads "保存管理员账号" again. Switched on or off elsewhere, it applies to this device as well.
     func refreshRemembersAdmin() async {
-        guard let session = activeSession, let remembers = try? await session.api.fetchRemembersAdmin(),
-              sessionID == session.id else { return }
+        guard let session = activeSession, session.user.policy.isAdministrator, !session.account.privateAccount,
+              let remembers = try? await session.api.fetchRemembersAdmin(),
+              // Changed here in the meantime, the answer is out of date.
+              sessionID == session.id, activeSession?.remembersAdmin == session.remembersAdmin else { return }
         activeSession?.remembersAdmin = remembers
-        if !remembers { await stopKeepingAccount() }
+        if !remembers {
+            await stopKeepingAccount()
+        } else if activeSession?.isEphemeral == true, rememberAccountDefault {
+            try? await keepAccount()
+        }
     }
 
     /// Lets an administrator choose for all clients whether they stay signed in. Applies to this device right away.
@@ -1028,23 +1052,30 @@ public final class OSMAppState {
                 await stopKeepingAccount()
                 return
             }
-            try await sessionStore.save(
-                account: session.account, token: session.accessToken, keepSignedIn: true, savePassword: savePasswordDefault
-            )
-            rememberAccountDefault = true
-            activeSession?.isEphemeral = false
-            savedAccounts = await sessionStore.savedAccounts()
+            try await keepAccount()
         } catch {
             guard sessionID == session.id else { return }
             actionNotice = "「保存管理员账号」未能保存：\(error.localizedDescription)"
         }
     }
 
+    /// Saves what the account was signed in with, as if it had been allowed from the start.
+    private func keepAccount() async throws {
+        guard let session = activeSession else { return }
+        try await sessionStore.save(
+            account: session.account, token: session.accessToken, password: session.password,
+            keepSignedIn: true, savePassword: savePasswordDefault
+        )
+        savedAccounts = await sessionStore.savedAccounts()
+        rememberAccountDefault = true
+        guard sessionID == session.id else { return }
+        activeSession?.isEphemeral = false
+    }
+
     private func stopKeepingAccount() async {
         guard let account = activeSession?.account else { return }
         activeSession?.isEphemeral = true
-        await sessionStore.remove(accountId: account.id)
-        savedAccounts = await sessionStore.savedAccounts()
+        await sessionStore.clearCredentials(for: account.id)
     }
 
     /// Picks up what has been changed in the web client or on another device.
@@ -1138,8 +1169,7 @@ public final class OSMAppState {
     }
 
     private func discard(_ session: OSMActiveSession) async {
-        await sessionStore.remove(accountId: session.account.id)
-        savedAccounts = await sessionStore.savedAccounts()
+        await sessionStore.clearCredentials(for: session.account.id)
         await session.api.logout()
     }
 
