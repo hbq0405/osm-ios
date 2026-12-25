@@ -33,6 +33,7 @@ extension View {
 struct OSMPreferencesView: View {
     @Environment(OSMAppState.self) private var appState
     @State private var isChangingLock = false
+    @State private var isChangingRemembered = false
 
     var body: some View {
         Group {
@@ -55,6 +56,18 @@ struct OSMPreferencesView: View {
         .navigationTitle("偏好设置")
         .navigationBarTitleDisplayMode(.inline)
         .task { await appState.refreshPreferences() }
+        .task {
+            guard canBeRemembered else { return }
+            // An answer still on its way would undo a change made meanwhile.
+            isChangingRemembered = true
+            await appState.refreshRemembersAdmin()
+            isChangingRemembered = false
+        }
+    }
+
+    /// The server has this choice for administrators only, and never keeps a private account.
+    private var canBeRemembered: Bool {
+        appState.isAdmin && appState.activeAccount?.privateAccount == false
     }
 
     private func form(_ preferences: OSMClientPreferences) -> some View {
@@ -126,6 +139,25 @@ struct OSMPreferencesView: View {
             }
             .disabled(appState.preferencesLocked)
             .listRowBackground(OSMTheme.surface)
+
+            if canBeRemembered {
+                Section("账号") {
+                    Toggle(isOn: Binding(
+                        get: { appState.activeSession?.remembersAdmin == true },
+                        set: { remembers in
+                            isChangingRemembered = true
+                            Task {
+                                await appState.setRemembersAdmin(remembers)
+                                isChangingRemembered = false
+                            }
+                        }
+                    )) {
+                        label("保存管理员账号", "关闭时不保存登录和密码，每次打开 App 都要输入密码。网页和其他设备共用")
+                    }
+                    .disabled(isChangingRemembered)
+                }
+                .listRowBackground(OSMTheme.surface)
+            }
         }
         .osmPreferencesList()
         .refreshable { await appState.refreshPreferences() }

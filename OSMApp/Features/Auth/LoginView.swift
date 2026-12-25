@@ -204,6 +204,13 @@ struct LoginView: View {
                             }
                         }
                         .osmGlassCard(cornerRadius: 16)
+
+                        if keepSignedIn {
+                            Text("管理员需在「偏好设置」中开启「保存管理员账号」，以上选项才会生效。")
+                                .font(.caption2)
+                                .foregroundStyle(OSMTheme.textSecondary)
+                                .padding(.horizontal, 4)
+                        }
                     }
 
                     if let err = errorText ?? appState.authErrorMessage {

@@ -80,6 +80,11 @@ enum OSMServerEditError: LocalizedError {
     }
 }
 
+/// The account may not be kept on this device, although something of it had been saved.
+private struct OSMAccountNotKept: LocalizedError {
+    var errorDescription: String? { "此账号不保存登录，请重新输入密码" }
+}
+
 public struct OSMActiveSession {
     public let id: UUID
     public var account: OSMSavedAccount
@@ -87,7 +92,14 @@ public struct OSMActiveSession {
     public let api: OSMAPIClient
     public let accessToken: String
     public var resolvedBaseURL: String
-    public let isEphemeral: Bool
+    public var isEphemeral: Bool
+    /// "保存管理员账号", which an administrator has on the server for all clients.
+    public var remembersAdmin = false
+
+    /// Private accounts, and administrators unless they allow it, enter their password every time.
+    var mayBeKept: Bool {
+        !account.privateAccount && (!user.policy.isAdministrator || remembersAdmin)
+    }
 
     var preferenceScope: OSMPreferenceScope {
         OSMPreferenceScope(serverId: account.serverId, serverEntry: account.serverEntry, userId: user.id)
@@ -219,6 +231,8 @@ public final class OSMAppState {
     private var pendingHomeRefresh: UUID?
     private var lastHomeRefresh: Date?
     private var sessionTransitionNonce: UInt64 = 0
+    /// When the app went to the background.
+    private var leftAt: Date?
 
     public init(
         sessionStore: OSMSessionStore = OSMSessionStore(),
@@ -256,6 +270,7 @@ public final class OSMAppState {
         isBootstrapping = true
         defer { isBootstrapping = false }
 
+        await sessionStore.removePrivateAccounts()
         savedAccounts = await sessionStore.savedAccounts()
         savedServers = await sessionStore.savedServers()
         lastServerEntry = await sessionStore.lastServerEntry()
@@ -267,11 +282,7 @@ public final class OSMAppState {
         }
 
         do {
-            let newSession = try await verifyAndBuildSession(
-                account: restored.account,
-                token: restored.token,
-                isEphemeral: false
-            )
+            let newSession = try await restoreSession(account: restored.account, token: restored.token)
             guard nonce == sessionTransitionNonce else { return }
             await commitSession(newSession, persistAsActive: true)
         } catch OSMAPIError.unauthorized {
@@ -289,7 +300,8 @@ public final class OSMAppState {
         password: String,
         keepSignedIn: Bool = true,
         savePassword: Bool = false,
-        customServerName: String? = nil
+        customServerName: String? = nil,
+        isPasswordTyped: Bool = true
     ) async throws {
         let nonce = nextTransitionNonce()
         authErrorMessage = nil
@@ -345,6 +357,26 @@ public final class OSMAppState {
             lastUsedAt: Date()
         )
 
+        var newSession = OSMActiveSession(
+            id: UUID(),
+            account: account,
+            user: me,
+            api: client,
+            accessToken: auth.accessToken,
+            resolvedBaseURL: resolvedEndpoint,
+            isEphemeral: !keepSignedIn
+        )
+        if me.policy.isAdministrator, !account.privateAccount {
+            newSession.remembersAdmin = (try? await client.fetchRemembersAdmin()) ?? false
+        }
+        if !newSession.mayBeKept {
+            newSession.isEphemeral = true
+            if !isPasswordTyped {
+                await discard(newSession)
+                throw OSMAPIError.unauthorized(OSMAccountNotKept().localizedDescription)
+            }
+        }
+
         guard nonce == sessionTransitionNonce else { return }
 
         try await sessionStore.save(
@@ -352,7 +384,8 @@ public final class OSMAppState {
             token: auth.accessToken,
             password: (keepSignedIn && savePassword) ? password : nil,
             keepSignedIn: keepSignedIn,
-            savePassword: keepSignedIn && savePassword
+            savePassword: keepSignedIn && savePassword,
+            mayKeep: newSession.mayBeKept
         )
         savedAccounts = await sessionStore.savedAccounts()
         savedServers = await sessionStore.savedServers()
@@ -362,16 +395,7 @@ public final class OSMAppState {
         rememberAccountDefault = keepSignedIn
         savePasswordDefault = keepSignedIn && savePassword
 
-        let newSession = OSMActiveSession(
-            id: UUID(),
-            account: account,
-            user: me,
-            api: client,
-            accessToken: auth.accessToken,
-            resolvedBaseURL: resolvedEndpoint,
-            isEphemeral: !keepSignedIn
-        )
-        await commitSession(newSession, persistAsActive: keepSignedIn)
+        await commitSession(newSession, persistAsActive: !newSession.isEphemeral)
     }
 
     public func quickLogin(account: OSMSavedAccount) async throws {
@@ -380,14 +404,13 @@ public final class OSMAppState {
 
         if let token = await sessionStore.token(for: account), !token.isEmpty {
             do {
-                let newSession = try await verifyAndBuildSession(
-                    account: account,
-                    token: token,
-                    isEphemeral: false
-                )
+                let newSession = try await restoreSession(account: account, token: token)
                 guard nonce == sessionTransitionNonce else { return }
                 await commitSession(newSession, persistAsActive: true)
                 return
+            } catch let error as OSMAccountNotKept {
+                // Leads to the password field.
+                throw OSMAPIError.unauthorized(error.localizedDescription)
             } catch OSMAPIError.unauthorized {
                 // Invalidate stale token for target account without disturbing the current active session.
                 await sessionStore.clearToken(for: account.id)
@@ -399,7 +422,8 @@ public final class OSMAppState {
                         password: password,
                         keepSignedIn: true,
                         savePassword: true,
-                        customServerName: account.serverName
+                        customServerName: account.serverName,
+                        isPasswordTyped: false
                     )
                     return
                 }
@@ -417,7 +441,8 @@ public final class OSMAppState {
                 password: password,
                 keepSignedIn: true,
                 savePassword: true,
-                customServerName: account.serverName
+                customServerName: account.serverName,
+                isPasswordTyped: false
             )
             return
         }
@@ -457,6 +482,7 @@ public final class OSMAppState {
             movedSession = try await verifyAndBuildSession(
                 account: current.account.moved(to: updated), token: current.accessToken, isEphemeral: current.isEphemeral
             )
+            movedSession?.remembersAdmin = current.remembersAdmin
         }
         guard nonce == sessionTransitionNonce else { return }
         try await sessionStore.updateServer(server, to: updated)
@@ -968,6 +994,59 @@ public final class OSMAppState {
 
     // MARK: - Account Preferences
 
+    /// An account that is not kept is signed out when the app was left for more than a minute, as iOS may keep the app
+    /// running for days. Something still playing means that it has not been left.
+    func appDidChangeForeground(_ isForeground: Bool) {
+        guard isForeground else {
+            leftAt = Date()
+            return
+        }
+        guard let leftAt else { return }
+        self.leftAt = nil
+        guard let activeSession, !activeSession.mayBeKept, Date().timeIntervalSince(leftAt) > 60,
+              videoPlayback?.session.status.isPlaying != true, !musicPlayer.isPlaying else { return }
+        dismissSheets()
+        Task { await logoutCurrent() }
+    }
+
+    /// Reads "保存管理员账号" again. Switched off elsewhere, the account is no longer kept here either.
+    func refreshRemembersAdmin() async {
+        guard let session = activeSession, let remembers = try? await session.api.fetchRemembersAdmin(),
+              sessionID == session.id else { return }
+        activeSession?.remembersAdmin = remembers
+        if !remembers { await stopKeepingAccount() }
+    }
+
+    /// Lets an administrator choose for all clients whether they stay signed in. Applies to this device right away.
+    func setRemembersAdmin(_ remembers: Bool) async {
+        guard let session = activeSession else { return }
+        do {
+            let saved = try await session.api.saveRemembersAdmin(remembers)
+            guard sessionID == session.id else { return }
+            activeSession?.remembersAdmin = saved
+            guard saved else {
+                await stopKeepingAccount()
+                return
+            }
+            try await sessionStore.save(
+                account: session.account, token: session.accessToken, keepSignedIn: true, savePassword: savePasswordDefault
+            )
+            rememberAccountDefault = true
+            activeSession?.isEphemeral = false
+            savedAccounts = await sessionStore.savedAccounts()
+        } catch {
+            guard sessionID == session.id else { return }
+            actionNotice = "「保存管理员账号」未能保存：\(error.localizedDescription)"
+        }
+    }
+
+    private func stopKeepingAccount() async {
+        guard let account = activeSession?.account else { return }
+        activeSession?.isEphemeral = true
+        await sessionStore.remove(accountId: account.id)
+        savedAccounts = await sessionStore.savedAccounts()
+    }
+
     /// Picks up what has been changed in the web client or on another device.
     public func refreshPreferences() async {
         guard let session = activeSession, preferencesTask == nil, !preferencesLocked else { return }
@@ -1043,6 +1122,25 @@ public final class OSMAppState {
     private func nextTransitionNonce() -> UInt64 {
         sessionTransitionNonce &+= 1
         return sessionTransitionNonce
+    }
+
+    /// Signs in with what has been saved, unless the account may not be kept any more.
+    private func restoreSession(account: OSMSavedAccount, token: String) async throws -> OSMActiveSession {
+        var session = try await verifyAndBuildSession(account: account, token: token, isEphemeral: false)
+        if session.user.policy.isAdministrator, !session.account.privateAccount {
+            session.remembersAdmin = try await session.api.fetchRemembersAdmin()
+        }
+        guard session.mayBeKept else {
+            await discard(session)
+            throw OSMAccountNotKept()
+        }
+        return session
+    }
+
+    private func discard(_ session: OSMActiveSession) async {
+        await sessionStore.remove(accountId: session.account.id)
+        savedAccounts = await sessionStore.savedAccounts()
+        await session.api.logout()
     }
 
     private func verifyAndBuildSession(

@@ -227,9 +227,9 @@ public final class OSMPlayerSession {
         backend?.onTracksChange = { [weak self] audios, activeA, subs, activeS in
             // A converted stream only knows what the server put into it; `open` lists the tracks of the source.
             guard let self, self.transcode == nil else { return }
-            self.audioTracks = audios
+            self.audioTracks = audios.map { self.labeledLikeServer($0, in: self.activeSource?.audioStreams) }
             self.activeAudioTrackId = activeA
-            self.subtitleTracks = subs.map(self.labeledLikeServer)
+            self.subtitleTracks = subs.map { self.labeledLikeServer($0, in: self.activeSource?.subtitleStreams) }
             if self.isSubtitleTranslationActive {
                 if activeS != nil {
                     self.backend?.selectSubtitleTrack(id: nil)
@@ -1169,9 +1169,9 @@ public final class OSMPlayerSession {
     }
 
     /// The engine only knows the name in the file; the server has a cleaned-up one.
-    private func labeledLikeServer(_ track: OSMPlayerTrack) -> OSMPlayerTrack {
+    private func labeledLikeServer(_ track: OSMPlayerTrack, in streams: [OSMMediaStream]?) -> OSMPlayerTrack {
         guard bonusTitleId == nil, !track.isExternal,
-              let stream = activeSource?.subtitleStreams.first(where: { !$0.isExternal && $0.index == track.id })
+              let stream = streams?.first(where: { !$0.isExternal && $0.index == track.id })
         else { return track }
         return OSMPlayerTrack(id: track.id, title: stream.formattedLabel, language: track.language, codec: track.codec)
     }

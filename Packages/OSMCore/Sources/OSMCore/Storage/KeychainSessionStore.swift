@@ -76,6 +76,8 @@ public final class OSMKeychainStorage: OSMSecretStorage {
 ///   Raw passwords are NOT saved by default unless `savePassword == true` is explicitly opted in.
 /// - `keepSignedIn == false` (ephemeral session): persists neither token nor password nor active ID;
 ///   relaunching the app will never restore this session.
+/// - `mayKeep == false` (private accounts, and administrators unless they allow it): the same whatever has been
+///   chosen, but the server's address and the choice itself stay for the next login.
 public actor OSMSessionStore {
     private let defaultsKeyAccounts = "osm.ios.savedAccounts.v1"
     private let defaultsKeyServers = "osm.ios.savedServers.v1"
@@ -253,18 +255,13 @@ public actor OSMSessionStore {
         token: String,
         password: String? = nil,
         keepSignedIn: Bool = true,
-        savePassword: Bool = false
+        savePassword: Bool = false,
+        mayKeep: Bool = true
     ) throws {
         setRememberAccountPreference(keepSignedIn)
         setSavePasswordPreference(keepSignedIn && savePassword)
 
         if keepSignedIn {
-            try secrets.save(secret: token, forKey: account.id)
-            if savePassword, let password, !password.isEmpty {
-                try secrets.save(secret: password, forKey: passwordKey(for: account.id))
-            } else {
-                secrets.delete(forKey: passwordKey(for: account.id))
-            }
             setLastServerEntry(account.serverEntry)
             saveServer(OSMSavedServer(
                 serverEntry: account.serverEntry,
@@ -272,6 +269,14 @@ public actor OSMSessionStore {
                 serverName: account.serverName,
                 lastUsedAt: account.lastUsedAt
             ))
+        }
+        if keepSignedIn && mayKeep {
+            try secrets.save(secret: token, forKey: account.id)
+            if savePassword, let password, !password.isEmpty {
+                try secrets.save(secret: password, forKey: passwordKey(for: account.id))
+            } else {
+                secrets.delete(forKey: passwordKey(for: account.id))
+            }
             var list = savedAccounts().filter { $0.id != account.id }
             list.insert(account, at: 0)
             let data = try JSONEncoder().encode(list)
@@ -333,6 +338,11 @@ public actor OSMSessionStore {
                 defaults.set(data, forKey: defaultsKeyAccounts)
             }
         }
+    }
+
+    /// Removes what versions up to 0.3.2 have saved of private accounts.
+    public func removePrivateAccounts() {
+        for account in savedAccounts() where account.privateAccount { remove(accountId: account.id) }
     }
 
     public func remove(accountId: String) {

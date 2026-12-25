@@ -701,6 +701,47 @@ struct OSMCoreTests {
         #expect(await storeAfterRelaunch.activeAccount() == nil)
         #expect(await storeAfterRelaunch.token(for: account) == nil)
         #expect(await storeAfterRelaunch.savedAccounts().count == 1)
+
+        // 5. An account that may not be kept loses what has been saved of it. Server address and choices stay.
+        try await storeAfterRelaunch.save(
+            account: account, token: "tok-b", password: "raw-password", keepSignedIn: true, savePassword: true
+        )
+        try await storeAfterRelaunch.save(
+            account: account, token: "tok-c", password: "raw-password", keepSignedIn: true, savePassword: true, mayKeep: false
+        )
+        #expect(await storeAfterRelaunch.activeAccount() == nil)
+        #expect(await storeAfterRelaunch.savedAccounts().isEmpty)
+        #expect(await storeAfterRelaunch.token(for: account) == nil)
+        #expect(await storeAfterRelaunch.rememberedPassword(for: account) == nil)
+        #expect(await storeAfterRelaunch.savedServers().map(\.serverEntry) == [account.serverEntry])
+        #expect(await storeAfterRelaunch.lastServerEntry() == account.serverEntry)
+        #expect(await storeAfterRelaunch.rememberAccountPreference())
+        #expect(await storeAfterRelaunch.savePasswordPreference())
+    }
+
+    @Test("Private accounts saved by earlier versions are removed with their credentials, others stay")
+    func removesPrivateAccounts() async throws {
+        let suiteName = "osm.tests.private.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let store = OSMSessionStore(suiteName: suiteName, secrets: InMemorySecretStorage())
+        func account(_ id: String, isPrivate: Bool) -> OSMSavedAccount {
+            OSMSavedAccount(
+                serverEntry: "https://osm.example.com", serverId: "srv-1", serverName: "Home OSM",
+                userId: id, username: id, privateAccount: isPrivate
+            )
+        }
+        let family = account("family", isPrivate: false), hidden = account("hidden", isPrivate: true)
+        try await store.save(account: family, token: "tok-f", password: "pw-f", savePassword: true)
+        try await store.save(account: hidden, token: "tok-h", password: "pw-h", savePassword: true)
+
+        await store.removePrivateAccounts()
+
+        #expect(await store.activeAccount() == nil)
+        #expect(await store.savedAccounts().map(\.userId) == ["family"])
+        #expect(await store.token(for: hidden) == nil)
+        #expect(await store.rememberedPassword(for: hidden) == nil)
+        #expect(await store.token(for: family) == "tok-f")
+        #expect(await store.rememberedPassword(for: family) == "pw-f")
     }
 
     @Test("Editing a server keeps its accounts signed in under the new address")
@@ -1468,6 +1509,26 @@ struct OSMAPIClientBrowsingTests {
         #expect(OSMTrackPreference.audio.summary(
             personal: preferences.playback.audioPriority, global: preferences.playback.globalAudioPriority
         ) == "国语 → 原语言 → 英语 · 全局")
+    }
+
+    @Test("Administrators are only remembered where the server says so, not when unset or unknown to it")
+    func remembersAdmin() async throws {
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"remember_admin_account":true}"#)
+        #expect(try await client.fetchRemembersAdmin())
+        #expect(MockAPIURLProtocol.lastRequest?.url?.path == "/api/tv/Users/Me/AccountPreferences")
+        MockAPIURLProtocol.respond(200, #"{"remember_admin_account":null}"#)
+        #expect(try await client.fetchRemembersAdmin() == false)
+        MockAPIURLProtocol.respond(404, #"{"detail":"Not Found"}"#)
+        #expect(try await client.fetchRemembersAdmin() == false)
+        MockAPIURLProtocol.respond(503, #"{"detail":"x"}"#)
+        await #expect(throws: OSMAPIError.self) { _ = try await client.fetchRemembersAdmin() }
+
+        MockAPIURLProtocol.respond(200, #"{"remember_admin_account":true}"#)
+        #expect(try await client.saveRemembersAdmin(true))
+        let request = try #require(MockAPIURLProtocol.lastRequest)
+        #expect(request.httpMethod == "PUT")
+        #expect(MockAPIURLProtocol.json(of: request) == ["remember_admin_account": true])
     }
 
     @Test("Saving a preference sends back everything else and starts over when another client was faster")

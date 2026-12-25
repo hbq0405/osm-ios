@@ -47,6 +47,7 @@ struct OSMRootContainerView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
+            appState.appDidChangeForeground(phase != .background)
             if phase == .active { Task { await appState.refreshPreferences() } }
             // Also `.inactive`: the app switcher or a notification does not leave the foreground.
             appState.ingestMonitor.setForeground(phase != .background)

@@ -268,6 +268,35 @@ public actor OSMAPIClient {
         }
     }
 
+    private struct AccountPreferences: Codable {
+        /// `null` until it has been chosen for the first time.
+        let remembersAdmin: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case remembersAdmin = "remember_admin_account"
+        }
+    }
+
+    private static let accountPreferencesPath = "/api/tv/Users/Me/AccountPreferences"
+
+    /// Whether clients may keep this administrator signed in ("保存管理员账号" in the web client).
+    public func fetchRemembersAdmin() async throws -> Bool {
+        do {
+            let saved: AccountPreferences = try await request(method: "GET", path: Self.accountPreferencesPath)
+            return saved.remembersAdmin ?? false
+        } catch OSMAPIError.httpError(statusCode: 404, _) {
+            // A server without this setting.
+            return false
+        }
+    }
+
+    public func saveRemembersAdmin(_ remembers: Bool) async throws -> Bool {
+        let saved: AccountPreferences = try await request(
+            method: "PUT", path: Self.accountPreferencesPath, body: AccountPreferences(remembersAdmin: remembers)
+        )
+        return saved.remembersAdmin ?? false
+    }
+
     private struct ResumeLibraries: Decodable {
         let libraries: [OSMResumeLibrary]
     }
