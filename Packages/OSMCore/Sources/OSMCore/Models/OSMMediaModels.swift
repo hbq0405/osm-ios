@@ -316,6 +316,8 @@ public struct OSMMediaStream: Sendable, Codable, Equatable, Hashable, Identifiab
     }
 
     public var formattedLabel: String {
+        // Only the title of a subtitle says what sets it apart, such as effects or the dub it goes with.
+        if type?.lowercased() == "subtitle", let title, !title.isEmpty { return title }
         if let displayTitle, !displayTitle.isEmpty { return displayTitle }
         var parts: [String] = []
         if let title, !title.isEmpty { parts.append(title) }

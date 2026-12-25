@@ -455,7 +455,7 @@ struct OSMCoreTests {
 
     @Test("Isolates credentials on external ISO and audio targets while keeping 115-compatible User-Agent")
     func originIsolatedMediaHeaders() throws {
-        let identity = OSMClientIdentity(deviceId: "dev-1", deviceName: "iPhone")
+        let identity = OSMClientIdentity(appVersion: "1.0", deviceId: "dev-1", deviceName: "iPhone")
         let serverBase = "https://osm.example.com:8443"
 
         // 1. Same-origin regular stream -> keeps token & UA
@@ -525,7 +525,7 @@ struct OSMCoreTests {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockRedirectURLProtocol.self]
         let mockSession = URLSession(configuration: config)
-        let identity = OSMClientIdentity(deviceId: "dev-redirect", deviceName: "iPhone")
+        let identity = OSMClientIdentity(appVersion: "1.0", deviceId: "dev-redirect", deviceName: "iPhone")
 
         MockRedirectURLProtocol.reset()
         MockRedirectURLProtocol.handler = { request in
@@ -921,6 +921,22 @@ struct OSMCoreTests {
         #expect(skips(OSMSkipRegion(kind: .intro, label: "片头", start: 100, end: 130), at: 100))
     }
 
+    @Test("Subtitles go by their own title, audio tracks by the display title")
+    func trackLabels() throws {
+        let source = try JSONDecoder().decode(OSMMediaSource.self, from: Data(#"""
+        {"Id":"v","MediaStreams":[
+          {"Index":1,"Type":"Audio","Title":"国语","DisplayTitle":"国语 (DTS-HD MA 5.1)"},
+          {"Index":2,"Type":"Subtitle","Language":"chi","Title":"中文简体","DisplayTitle":"中文简体 (SUBRIP)"},
+          {"Index":3,"Type":"Subtitle","Language":"chi","Title":"中文简体特效（公映·国语）","DisplayTitle":"中文简体 (PGSSUB)"},
+          {"Index":4,"Type":"Subtitle","Language":"eng","Title":"","DisplayTitle":"英文 (SUBRIP)"}]}
+        """#.utf8))
+        #expect(source.audioStreams.map(\.formattedLabel) == ["国语 (DTS-HD MA 5.1)"])
+        #expect(source.subtitleStreams.map(\.formattedLabel) == ["中文简体", "中文简体特效（公映·国语）", "英文 (SUBRIP)"])
+        #expect(source.initialSubtitle(choice: .track(language: "chi", label: "中文简体特效（公映·国语）")) == .stream(index: 3))
+        // Remembered by an older version of the app.
+        #expect(source.initialSubtitle(choice: .track(language: "chi", label: "中文简体 (PGSSUB)")) == .stream(index: 3))
+    }
+
     @Test("Each subtitle has its own saved delay, and none without a key from the server")
     func subtitleOffsets() throws {
         func source(_ id: String, second: String = "外挂", key: String = "b") throws -> OSMMediaSource {
@@ -1238,7 +1254,7 @@ struct OSMAPIClientBrowsingTests {
         config.protocolClasses = [MockAPIURLProtocol.self]
         return OSMAPIClient(
             serverEntry: serverEntry,
-            identity: OSMClientIdentity(deviceId: "d", deviceName: "iPhone"),
+            identity: OSMClientIdentity(appVersion: "1.0", deviceId: "d", deviceName: "iPhone"),
             accessToken: "tok",
             userId: "u-1",
             session: URLSession(configuration: config),

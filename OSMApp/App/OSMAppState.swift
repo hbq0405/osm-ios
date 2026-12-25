@@ -1204,6 +1204,9 @@ public final class OSMAppState {
         }
     }
 
+    /// `MARKETING_VERSION` in project.yml.
+    static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+
     private func makeIdentity() async -> OSMClientIdentity {
         let deviceId = await sessionStore.deviceId()
         #if os(iOS)
@@ -1211,6 +1214,6 @@ public final class OSMAppState {
         #else
         let deviceName = "Mac"
         #endif
-        return OSMClientIdentity(deviceId: deviceId, deviceName: deviceName)
+        return OSMClientIdentity(appVersion: Self.appVersion, deviceId: deviceId, deviceName: deviceName)
     }
 }

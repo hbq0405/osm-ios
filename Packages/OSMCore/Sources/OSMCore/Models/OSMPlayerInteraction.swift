@@ -67,7 +67,9 @@ public extension OSMMediaSource {
             return .translation
         case .track(let language, let label):
             let sameLanguage = subtitleStreams.filter { $0.language == language }
+            // Up to 0.3.1 the display title was remembered.
             if let match = sameLanguage.first(where: { $0.formattedLabel == label })
+                ?? sameLanguage.first(where: { $0.displayTitle == label })
                 ?? (language == nil ? nil : sameLanguage.first) {
                 return .stream(index: match.index)
             }

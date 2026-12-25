@@ -50,7 +50,8 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
 │   └── OSMPlayer/               # AetherEngine 硬解后端、弹幕、字幕层、实时翻译与锁文件
 ├── OSMApp/                      # SwiftUI 主应用（首页、媒体库、音乐、照片、详情、播放器、管理）
 ├── scripts/
-│   └── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）
+│   ├── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）
+│   └── check-release-version.sh # 发布前检查版本号是否比上次发布的新
 └── .github/workflows/ci.yml     # 单元测试、脚本校验、iOS Release Archive 验收与发布 CI
 ```
 
@@ -84,9 +85,12 @@ OSM_IOS_BUILD_ROOT=/path/to/external/osm-ios ./scripts/build-ipa.sh
 ```
 
 ### 发布版本
-先修改 `project.yml` 的 `MARKETING_VERSION` 与 `OSMClientIdentity` 的默认 `appVersion` 并合并到 `main`，再推送同名标签（如 `v0.2.0`），GitHub Actions 会编译未签名 `.ipa` 并发布到 Releases：
+版本号只在 `project.yml` 的 `MARKETING_VERSION` 改一处，App 内「我的」页底部和发给服务器的客户端版本都取自这里。每次发布都必须用比上次更新的版本号，上次发布的版本以 GitHub 上最新的 `v*` 标签为准。
+
+改好版本号后先检查，再合并到 `main` 并推送同名标签，GitHub Actions 会再检查一遍，然后编译未签名 `.ipa` 并发布到 Releases：
 ```bash
-git tag v0.2.0 && git push origin v0.2.0
+./scripts/check-release-version.sh
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
 ## 许可与第三方开源声明

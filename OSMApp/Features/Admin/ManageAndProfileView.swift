@@ -113,6 +113,11 @@ struct ManageAndProfileView: View {
                         .osmGlassCard(cornerRadius: 16, tint: OSMTheme.crimson)
                 }
                 .buttonStyle(.plain)
+
+                Text("OSM iOS \(OSMAppState.appVersion)")
+                    .font(.caption)
+                    .foregroundStyle(OSMTheme.textSecondary)
+                    .frame(maxWidth: .infinity)
             }
             .padding(.horizontal, 18)
             .padding(.top, 12)

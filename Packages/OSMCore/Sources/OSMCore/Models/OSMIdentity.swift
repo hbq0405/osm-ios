@@ -12,7 +12,7 @@ public struct OSMClientIdentity: Sendable, Codable, Equatable {
 
     public init(
         clientName: String = "OSM iOS",
-        appVersion: String = "0.3.1",
+        appVersion: String,
         deviceId: String,
         deviceName: String = "iPhone",
         userAgent: String? = nil

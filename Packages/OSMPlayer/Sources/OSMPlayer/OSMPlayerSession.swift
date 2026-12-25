@@ -229,7 +229,7 @@ public final class OSMPlayerSession {
             guard let self, self.transcode == nil else { return }
             self.audioTracks = audios
             self.activeAudioTrackId = activeA
-            self.subtitleTracks = subs
+            self.subtitleTracks = subs.map(self.labeledLikeServer)
             if self.isSubtitleTranslationActive {
                 if activeS != nil {
                     self.backend?.selectSubtitleTrack(id: nil)
@@ -1166,6 +1166,14 @@ public final class OSMPlayerSession {
             }
         }
         changeTrack { [backend] in backend?.selectSubtitleTrack(id: id) }
+    }
+
+    /// The engine only knows the name in the file; the server has a cleaned-up one.
+    private func labeledLikeServer(_ track: OSMPlayerTrack) -> OSMPlayerTrack {
+        guard bonusTitleId == nil, !track.isExternal,
+              let stream = activeSource?.subtitleStreams.first(where: { !$0.isExternal && $0.index == track.id })
+        else { return track }
+        return OSMPlayerTrack(id: track.id, title: stream.formattedLabel, language: track.language, codec: track.codec)
     }
 
     private func rememberSubtitle(id: Int?) {

@@ -21,6 +21,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Require a New Version for a Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: ./scripts/check-release-version.sh "$GITHUB_REF_NAME"
+
       - name: Run OSMCore Swift Testing Suite
         working-directory: Packages/OSMCore
         run: swift test
@@ -28,6 +32,7 @@ jobs:
       - name: Lint Shell Script & Info.plist
         run: |
           bash -n scripts/build-ipa.sh
+          bash -n scripts/check-release-version.sh
           plutil -lint OSMApp/Resources/Info.plist
           git diff --check
 
