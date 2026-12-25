@@ -1,11 +1,7 @@
 name: iOS CI & Release Verification
 
+# Only by hand: macOS runners are rarely available, so releases are built and uploaded from a Mac (see README).
 on:
-  push:
-    branches: [ main ]
-    tags: [ 'v*' ]
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
 
 permissions:

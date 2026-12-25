@@ -52,7 +52,7 @@ OneStop Media（OSM）原生 iOS / iPadOS 客户端，基于 **Swift 6 + SwiftUI
 ├── scripts/
 │   ├── build-ipa.sh             # 生成未签名 .ipa 脚本（供 SideStore / AltStore / TrollStore 自签）
 │   └── check-release-version.sh # 发布前检查版本号是否比上次发布的新
-└── .github/workflows/ci.yml     # 单元测试、脚本校验、iOS Release Archive 验收与发布 CI
+└── .github/workflows/ci.yml     # 单元测试、打包与发布 CI（仅手动触发，平时在 Mac 上打包发布）
 ```
 
 ## 本地构建与测试
@@ -87,10 +87,15 @@ OSM_IOS_BUILD_ROOT=/path/to/external/osm-ios ./scripts/build-ipa.sh
 ### 发布版本
 版本号只在 `project.yml` 的 `MARKETING_VERSION` 改一处，App 内「我的」页底部和发给服务器的客户端版本都取自这里。每次发布都必须用比上次更新的版本号，上次发布的版本以 GitHub 上最新的 `v*` 标签为准。
 
-改好版本号后先检查，再合并到 `main` 并推送同名标签，GitHub Actions 会再检查一遍，然后编译未签名 `.ipa` 并发布到 Releases：
+GitHub 的 macOS 机器经常排不到，所以在 Mac 上打包并上传，推送代码和标签不会触发 GitHub 编译。改好版本号后（以 `0.4.0` 为例）：
 ```bash
-./scripts/check-release-version.sh
+./scripts/check-release-version.sh && ./scripts/build-ipa.sh
+# 提交并推送 main，再打标签
 git tag v0.4.0 && git push origin v0.4.0
+# 把上面生成的 IPA 改名为 OSM-0.4.0-unsigned.ipa 后上传
+shasum -a 256 OSM-0.4.0-unsigned.ipa > SHA256SUMS.txt
+gh release create v0.4.0 --verify-tag --title "OSM iOS v0.4.0" --generate-notes \
+  OSM-0.4.0-unsigned.ipa SHA256SUMS.txt THIRD_PARTY_NOTICES.md
 ```
 
 ## 许可与第三方开源声明
