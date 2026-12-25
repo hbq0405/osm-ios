@@ -111,3 +111,19 @@ jobs:
           (cd dist && sha256sum *.ipa > SHA256SUMS.txt)
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "OSM iOS $GITHUB_REF_NAME" --generate-notes \
             dist/*.ipa dist/SHA256SUMS.txt THIRD_PARTY_NOTICES.md
+
+      - name: Send Telegram release notification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_TO: ${{ secrets.TELEGRAM_TO }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TELEGRAM_TOKEN}" || -z "${TELEGRAM_TO}" ]]; then
+            echo "::warning::未配置 TELEGRAM_TOKEN 或 TELEGRAM_TO 仓库 Secrets，已跳过 Telegram 发版通知。"
+            exit 0
+          fi
+          RELEASE_JSON="$(mktemp)"
+          trap 'rm -f "$RELEASE_JSON"' EXIT
+          gh release view "$GITHUB_REF_NAME" --json name,tagName,url,body,isDraft > "$RELEASE_JSON"
+          python3 scripts/send-tg-release-notify.py --input "$RELEASE_JSON"

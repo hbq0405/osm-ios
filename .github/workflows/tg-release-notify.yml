@@ -1,0 +1,46 @@
+name: iOS Release Telegram Notification
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "指定要通知的 Release 标签（例如 v0.3.2；留空则取最新正式 Release）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Send iOS release notification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_TO: ${{ secrets.TELEGRAM_TO }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            RELEASE_JSON="$(mktemp)"
+            trap 'rm -f "$RELEASE_JSON"' EXIT
+            TAG="${INPUT_TAG:-}"
+            TAG="${TAG#"${TAG%%[![:space:]]*}"}"
+            TAG="${TAG%"${TAG##*[![:space:]]}"}"
+            if [[ -n "$TAG" ]]; then
+              gh release view --json name,tagName,url,body,isDraft -- "$TAG" > "$RELEASE_JSON"
+            else
+              gh release view --json name,tagName,url,body,isDraft > "$RELEASE_JSON"
+            fi
+            python3 scripts/send-tg-release-notify.py --input "$RELEASE_JSON"
+          else
+            python3 scripts/send-tg-release-notify.py
+          fi
