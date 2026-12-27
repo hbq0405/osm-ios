@@ -342,8 +342,19 @@ public final class OSMPlayerSession {
     public func setQuality(_ quality: OSMPlaybackQuality) {
         // Picking the same one again is worth another try if the server refused it.
         guard quality != self.quality || (quality.isTranscoded && transcode == nil) else { return }
+        // A conversion that is still being asked for has to be called off as well.
+        let isAskingForConversion = status == .loading && bonusTitleId == nil
+            && activeSource.map { Self.converts($0, at: self.quality) } == true
         self.quality = quality
-        if quality.isTranscoded || transcode != nil { reopen() }
+        let isConverted = quality.isTranscoded
+            || (bonusTitleId == nil && activeSource.map { Self.converts($0, at: quality) } == true)
+        if isConverted || transcode != nil || isAskingForConversion { reopen() }
+    }
+
+    /// Whether the server is asked for a conversion from the start. Automatic quality leaves that to the server, which
+    /// advises it for its own files outside the home network.
+    private static func converts(_ source: OSMMediaSource, at quality: OSMPlaybackQuality) -> Bool {
+        quality.isTranscoded || (quality == .auto && source.preferAutoTranscode && !source.isISO)
     }
 
     /// Loads the current version again where it is, keeping the tracks that are not given.
@@ -544,7 +555,8 @@ public final class OSMPlayerSession {
             self.subtitleOffsetSeconds = savedSubtitleOffset
 
             // The server only converts the film itself.
-            if bonusTitleId == nil, quality.isTranscoded || failure != nil {
+            if bonusTitleId == nil, failure != nil || Self.converts(source, at: quality) {
+                let isNetworkLimited = failure == nil && !quality.isTranscoded
                 let embedded = source.subtitleStreams.first { !$0.isExternal && .stream(index: $0.index) == subtitle }
                 // The previous conversion may have to make room first, which its `Stopped` report does.
                 await reportTask?.value
@@ -557,7 +569,8 @@ public final class OSMPlayerSession {
                         quality: quality,
                         positionSeconds: startPos,
                         audioStreamIndex: audioIndex,
-                        embeddedSubtitleIndex: embedded?.index
+                        embeddedSubtitleIndex: embedded?.index,
+                        networkLimited: isNetworkLimited ? source : nil
                     )
                     // On its own, so that a conversion that is no longer wanted is known and can be ended.
                     let answer = try await Task { try await api.requestTranscode(itemId: item.id, request: request) }.value
@@ -587,7 +600,12 @@ public final class OSMPlayerSession {
                 }
                 guard self.loadGeneration == gen, !Task.isCancelled else { return }
                 if transcode != nil {
-                    if failure != nil { showToast("本机无法播放原画，已改用服务器转码", seconds: 5) }
+                    if failure != nil {
+                        showToast("本机无法播放原画，已改用服务器转码", seconds: 5)
+                    } else if isNetworkLimited, !isSameItem {
+                        // Not again after a seek or another track, which also open the stream anew.
+                        showToast("外网自动转码中，可在画质菜单切换原画", seconds: 4)
+                    }
                     audioTracks = source.audioStreams.map {
                         OSMPlayerTrack(id: $0.index, title: $0.formattedLabel, language: $0.language, codec: $0.codec)
                     }
@@ -927,7 +945,7 @@ public final class OSMPlayerSession {
         let userId = await api.userId
         guard self.item?.id == item.id, activeReportContext != nil else { return }
         prepared = PreparedPlayback(itemId: episode.id, info: info)
-        guard !source.isISO, !quality.isTranscoded,
+        guard !source.isISO, !Self.converts(source, at: quality),
               let stream = try? Self.stream(for: source, endpoint: endpoint, token: token, userId: userId, identity: api.identity) else { return }
         await backend.prewarm(url: stream.url, httpHeaders: stream.headers)
     }

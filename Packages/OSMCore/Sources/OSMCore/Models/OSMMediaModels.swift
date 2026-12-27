@@ -345,6 +345,14 @@ public struct OSMMediaSource: Sendable, Codable, Equatable, Hashable, Identifiab
     public let defaultSubtitleStreamIndex: Int?
     public let chapters: [OSMChapterMarker]?
     public let subtitleTranslation: OSMSubtitleTranslationPlan?
+    /// Set by the server for its own files when this device is outside the home network and the original is above the
+    /// limits below: automatic quality should then ask for a conversion right away.
+    public let preferAutoTranscode: Bool
+    public let autoTranscodeReason: String?
+    /// In bits per second.
+    public let autoTranscodeBitrate: Int?
+    public let autoTranscodeWidth: Int?
+    public let autoTranscodeHeight: Int?
 
     enum CodingKeys: String, CodingKey {
         case id = "Id"
@@ -363,6 +371,11 @@ public struct OSMMediaSource: Sendable, Codable, Equatable, Hashable, Identifiab
         case defaultSubtitleStreamIndex = "DefaultSubtitleStreamIndex"
         case chapters = "Chapters"
         case subtitleTranslation = "SubtitleTranslation"
+        case preferAutoTranscode = "PreferAutoTranscode"
+        case autoTranscodeReason = "AutoTranscodeReason"
+        case autoTranscodeBitrate = "AutoTranscodeBitrate"
+        case autoTranscodeWidth = "AutoTranscodeWidth"
+        case autoTranscodeHeight = "AutoTranscodeHeight"
     }
 
     public init(
@@ -381,7 +394,12 @@ public struct OSMMediaSource: Sendable, Codable, Equatable, Hashable, Identifiab
         defaultAudioStreamIndex: Int? = nil,
         defaultSubtitleStreamIndex: Int? = nil,
         chapters: [OSMChapterMarker]? = nil,
-        subtitleTranslation: OSMSubtitleTranslationPlan? = nil
+        subtitleTranslation: OSMSubtitleTranslationPlan? = nil,
+        preferAutoTranscode: Bool = false,
+        autoTranscodeReason: String? = nil,
+        autoTranscodeBitrate: Int? = nil,
+        autoTranscodeWidth: Int? = nil,
+        autoTranscodeHeight: Int? = nil
     ) {
         self.id = id
         self.name = name
@@ -399,6 +417,11 @@ public struct OSMMediaSource: Sendable, Codable, Equatable, Hashable, Identifiab
         self.defaultSubtitleStreamIndex = defaultSubtitleStreamIndex
         self.chapters = chapters
         self.subtitleTranslation = subtitleTranslation
+        self.preferAutoTranscode = preferAutoTranscode
+        self.autoTranscodeReason = autoTranscodeReason
+        self.autoTranscodeBitrate = autoTranscodeBitrate
+        self.autoTranscodeWidth = autoTranscodeWidth
+        self.autoTranscodeHeight = autoTranscodeHeight
     }
 
     public init(from decoder: Decoder) throws {
@@ -419,6 +442,11 @@ public struct OSMMediaSource: Sendable, Codable, Equatable, Hashable, Identifiab
         defaultSubtitleStreamIndex = try c.decodeIfPresent(Int.self, forKey: .defaultSubtitleStreamIndex)
         chapters = try c.decodeIfPresent([OSMChapterMarker].self, forKey: .chapters)
         subtitleTranslation = try c.decodeIfPresent(OSMSubtitleTranslationPlan.self, forKey: .subtitleTranslation)
+        preferAutoTranscode = try c.decodeIfPresent(Bool.self, forKey: .preferAutoTranscode) ?? false
+        autoTranscodeReason = try c.decodeIfPresent(String.self, forKey: .autoTranscodeReason)
+        autoTranscodeBitrate = try c.decodeIfPresent(Int.self, forKey: .autoTranscodeBitrate)
+        autoTranscodeWidth = try c.decodeIfPresent(Int.self, forKey: .autoTranscodeWidth)
+        autoTranscodeHeight = try c.decodeIfPresent(Int.self, forKey: .autoTranscodeHeight)
     }
 
     public var videoStream: OSMMediaStream? {

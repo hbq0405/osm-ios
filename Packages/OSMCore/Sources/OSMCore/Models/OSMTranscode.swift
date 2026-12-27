@@ -39,6 +39,7 @@ public struct OSMTranscodeRequest: Sendable, Encodable, Equatable {
     public enum Reason: String, Sendable, Encodable {
         case userBitrate = "user_bitrate"
         case decoderError = "decoder_error"
+        case networkLimit = "network_limit"
     }
 
     struct Capability: Encodable, Equatable {
@@ -79,20 +80,29 @@ public struct OSMTranscodeRequest: Sendable, Encodable, Equatable {
     }
 
     /// Anything but a quality with a bitrate asks for the one set on the server, for a video that failed to play.
+    /// `networkLimited` is the source instead if the server advised to convert it, within the limits it gave.
     public init(
         mediaSourceId: String,
         playSessionId: String,
         quality: OSMPlaybackQuality,
         positionSeconds: TimeInterval,
         audioStreamIndex: Int?,
-        embeddedSubtitleIndex: Int?
+        embeddedSubtitleIndex: Int?,
+        networkLimited: OSMMediaSource? = nil
     ) {
         self.mediaSourceId = mediaSourceId
         self.playSessionId = playSessionId
-        self.reason = quality.isTranscoded ? .userBitrate : .decoderError
-        self.bitrate = max(0, quality.megabits) * 1_000_000
-        self.maxWidth = quality.width
-        self.maxHeight = quality.height
+        if let networkLimited {
+            self.reason = .networkLimit
+            self.bitrate = max(0, networkLimited.autoTranscodeBitrate ?? 0)
+            self.maxWidth = max(0, networkLimited.autoTranscodeWidth ?? 0)
+            self.maxHeight = max(0, networkLimited.autoTranscodeHeight ?? 0)
+        } else {
+            self.reason = quality.isTranscoded ? .userBitrate : .decoderError
+            self.bitrate = max(0, quality.megabits) * 1_000_000
+            self.maxWidth = quality.width
+            self.maxHeight = quality.height
+        }
         self.positionTicks = Int64(max(0, positionSeconds) * 10_000_000)
         self.audioStreamIndex = audioStreamIndex ?? -1
         self.subtitleIndex = embeddedSubtitleIndex ?? -1

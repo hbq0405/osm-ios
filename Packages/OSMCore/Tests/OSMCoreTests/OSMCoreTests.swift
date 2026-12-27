@@ -1796,6 +1796,36 @@ struct OSMAPIClientBrowsingTests {
         #expect(fallback["Bitrate"] as? Int == 0)
     }
 
+    @Test("The server's advice to convert its own files outside the home network is read and asked for as given")
+    func networkLimitedTranscode() async throws {
+        let decoder = JSONDecoder()
+        let plain = try decoder.decode(OSMMediaSource.self, from: Data(#"{"Id":"version-1"}"#.utf8))
+        #expect(!plain.preferAutoTranscode)
+        #expect(plain.autoTranscodeReason == nil)
+        #expect(plain.autoTranscodeBitrate == nil)
+        #expect(plain.autoTranscodeWidth == nil)
+        #expect(plain.autoTranscodeHeight == nil)
+
+        let advised = try decoder.decode(OSMMediaSource.self, from: Data(#"""
+        {"Id":"version-7","PreferAutoTranscode":true,"AutoTranscodeReason":"network_limit",
+         "AutoTranscodeBitrate":4000000,"AutoTranscodeWidth":1920,"AutoTranscodeHeight":1080}
+        """#.utf8))
+        #expect(advised.preferAutoTranscode)
+        #expect(advised.autoTranscodeReason == "network_limit")
+
+        let client = makeClient()
+        MockAPIURLProtocol.respond(200, #"{"DirectPlay":true}"#)
+        _ = try await client.requestTranscode(itemId: "item-9", request: OSMTranscodeRequest(
+            mediaSourceId: advised.id, playSessionId: "p-1", quality: .auto, positionSeconds: 0,
+            audioStreamIndex: 1, embeddedSubtitleIndex: nil, networkLimited: advised
+        ))
+        let sent = try #require(MockAPIURLProtocol.lastRequest.flatMap(MockAPIURLProtocol.json))
+        #expect(sent["Reason"] as? String == "network_limit")
+        #expect(sent["Bitrate"] as? Int == 4_000_000)
+        #expect(sent["MaxWidth"] as? Int == 1920)
+        #expect(sent["MaxHeight"] as? Int == 1080)
+    }
+
     @Test("Lyrics are requested in the way that lets the server search for missing ones")
     func musicLyrics() async throws {
         let client = makeClient()
