@@ -245,6 +245,7 @@ public struct OSMMediaStream: Sendable, Codable, Equatable, Hashable, Identifiab
     public let sampleRate: Int?
     public let videoRange: String?
     public let videoRangeType: String?
+    public let frameRate: Double?
     public let isDefault: Bool
     public let isExternal: Bool
     public let isForced: Bool
@@ -269,6 +270,7 @@ public struct OSMMediaStream: Sendable, Codable, Equatable, Hashable, Identifiab
         case sampleRate = "SampleRate"
         case videoRange = "VideoRange"
         case videoRangeType = "VideoRangeType"
+        case frameRate = "RealFrameRate"
         case isDefault = "IsDefault"
         case isExternal = "IsExternal"
         case isForced = "IsForced"
@@ -295,6 +297,7 @@ public struct OSMMediaStream: Sendable, Codable, Equatable, Hashable, Identifiab
         sampleRate = try c.decodeIfPresent(Int.self, forKey: .sampleRate)
         videoRange = try c.decodeIfPresent(String.self, forKey: .videoRange)
         videoRangeType = try c.decodeIfPresent(String.self, forKey: .videoRangeType)
+        frameRate = Self.frameRate(in: c)
         isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
         isExternal = try c.decodeIfPresent(Bool.self, forKey: .isExternal) ?? false
         isForced = try c.decodeIfPresent(Bool.self, forKey: .isForced) ?? false
@@ -302,6 +305,20 @@ public struct OSMMediaStream: Sendable, Codable, Equatable, Hashable, Identifiab
         generatedSubtitleId = try c.decodeIfPresent(String.self, forKey: .generatedSubtitleId)
         subtitleOffsetKey = try c.decodeIfPresent(String.self, forKey: .subtitleOffsetKey)
         subtitleOffsetMs = try c.decodeIfPresent(Int.self, forKey: .subtitleOffsetMs)
+    }
+
+    /// Depending on how the file was analyzed this is a number or a text such as "24000/1001".
+    private static func frameRate(in container: KeyedDecodingContainer<CodingKeys>) -> Double? {
+        let rate: Double?
+        if let number = try? container.decode(Double.self, forKey: .frameRate) {
+            rate = number
+        } else if let text = try? container.decode(String.self, forKey: .frameRate) {
+            let parts = text.split(separator: "/").map { Double($0) ?? 0 }
+            rate = parts.count == 2 ? parts[0] / parts[1] : parts.first
+        } else {
+            rate = nil
+        }
+        return rate.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 
     public var isBitmapSubtitle: Bool {

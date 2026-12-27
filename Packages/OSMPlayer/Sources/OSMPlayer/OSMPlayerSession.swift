@@ -583,7 +583,9 @@ public final class OSMPlayerSession {
                             sessionId: sessionId,
                             method: answer.method ?? "",
                             subtitleIndex: embedded?.index,
-                            burnsSubtitle: embedded?.isBitmapSubtitle == true
+                            burnsSubtitle: embedded?.isBitmapSubtitle == true,
+                            reason: request.reason,
+                            output: answer.mediaSource
                         )
                         (streamURL, headers) = try Self.stream(
                             for: OSMMediaSource(id: source.id, directStreamUrl: path),

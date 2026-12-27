@@ -1796,6 +1796,48 @@ struct OSMAPIClientBrowsingTests {
         #expect(fallback["Bitrate"] as? Int == 0)
     }
 
+    @Test("A conversion tells what comes out of it, and an answer without that still plays")
+    func transcodeOutput() async throws {
+        let decoder = JSONDecoder()
+        let answer = try decoder.decode(OSMTranscodeResponse.self, from: Data(#"""
+        {"SessionId":"ab12","DirectStreamUrl":"/x","Method":"QSV","MediaSource":{
+         "Id":"version-7","Container":"hls","Bitrate":8000000,"MediaStreams":[
+          {"Index":0,"Type":"Video","Codec":"h264","Profile":"High","Width":1920,"Height":1080,"BitRate":7408000,
+           "VideoRange":"SDR","RealFrameRate":23.976},
+          {"Index":2,"Type":"Audio","Codec":"aac","Channels":2,"BitRate":192000}]}}
+        """#.utf8))
+        let output = try #require(answer.mediaSource)
+        #expect(OSMMediaFormat.bitrate(output.bitrate) == "8 Mbps")
+        #expect(output.videoStream?.videoSummary == "1920×1080 H.264 High · SDR · 23.98 fps")
+        #expect(OSMMediaFormat.bitrate(output.videoStream?.bitRate) == "7.41 Mbps")
+        #expect(output.audioStreams.first?.audioSummary == "AAC 立体声")
+        #expect(OSMMediaFormat.bitrate(output.audioStreams.first?.bitRate) == "192 kbps")
+
+        let odd = try decoder.decode(OSMTranscodeResponse.self, from: Data(#"""
+        {"SessionId":"ab12","DirectStreamUrl":"/x","Method":"QSV","MediaSource":{"Id":7}}
+        """#.utf8))
+        #expect(odd.directStreamUrl == "/x")
+        #expect(odd.mediaSource == nil)
+    }
+
+    @Test("Streams of an original are put into words")
+    func streamSummaries() throws {
+        func stream(_ json: String) throws -> OSMMediaStream {
+            try JSONDecoder().decode(OSMMediaStream.self, from: Data(json.utf8))
+        }
+        #expect(try stream(#"""
+        {"Type":"Video","Codec":"hevc","Profile":"Main 10","Width":3840,"Height":2160,"VideoRange":"DolbyVision HDR10",
+         "RealFrameRate":"24000/1001"}
+        """#).videoSummary == "3840×2160 HEVC Main 10 · Dolby Vision HDR10 · 23.98 fps")
+        #expect(try stream(#"{"Type":"Video","Codec":"av1","RealFrameRate":"0/0"}"#).videoSummary == "AV1")
+        #expect(try stream(#"{"Type":"Audio","Codec":"dts","Profile":"DTS-HD MA","Channels":6}"#).audioSummary == "DTS-HD MA 5.1")
+        #expect(try stream(#"{"Type":"Audio","Codec":"truehd","Channels":8}"#).audioSummary == "TrueHD 7.1")
+        #expect(OSMMediaFormat.bitrate(38_240_000) == "38.2 Mbps")
+        #expect(OSMMediaFormat.bitrate(80_000_000) == "80 Mbps")
+        #expect(OSMMediaFormat.bitrate(0) == nil)
+        #expect(OSMMediaFormat.fileSize(0) == nil)
+    }
+
     @Test("The server's advice to convert its own files outside the home network is read and asked for as given")
     func networkLimitedTranscode() async throws {
         let decoder = JSONDecoder()

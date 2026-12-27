@@ -151,6 +151,14 @@ public struct OSMPlayerDiagnostics: Equatable, Sendable {
     public init() {}
 }
 
+/// What changes all the time while something plays. `nil` for whatever the engine cannot tell.
+public struct OSMPlaybackMeasurements: Equatable, Sendable {
+    public var bufferedSeconds: Double?
+    public var droppedFrames: Int?
+
+    public init() {}
+}
+
 /// Abstract backend interface for `OSMPlayerSession` (implemented by `AetherPlayerBackend` in production
 /// and mockable in unit tests).
 @MainActor
@@ -241,6 +249,9 @@ public struct OSMActiveTranscode: Equatable, Sendable {
     let subtitleIndex: Int?
     /// That subtitle is part of the picture.
     let burnsSubtitle: Bool
+    public let reason: OSMTranscodeRequest.Reason
+    /// What the converted stream consists of, under the stream numbers of the original.
+    public let output: OSMMediaSource?
 
     /// Whether switching to this embedded subtitle, or away from all of them, needs no other stream.
     func covers(embeddedSubtitle index: Int?) -> Bool {

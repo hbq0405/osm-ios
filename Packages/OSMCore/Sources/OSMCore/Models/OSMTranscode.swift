@@ -56,7 +56,7 @@ public struct OSMTranscodeRequest: Sendable, Encodable, Equatable {
 
     let mediaSourceId: String
     let playSessionId: String
-    let reason: Reason
+    public let reason: Reason
     let bitrate: Int
     let maxWidth: Int
     let maxHeight: Int
@@ -116,11 +116,24 @@ public struct OSMTranscodeResponse: Sendable, Decodable, Equatable {
     public let method: String?
     /// `false` when transcoding is switched off on the server.
     public let assistanceAllowed: Bool?
+    /// What the converted stream consists of, under the stream numbers of the original.
+    public let mediaSource: OSMMediaSource?
 
     enum CodingKeys: String, CodingKey {
         case sessionId = "SessionId"
         case directStreamUrl = "DirectStreamUrl"
         case method = "Method"
         case assistanceAllowed = "AssistanceAllowed"
+        case mediaSource = "MediaSource"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        directStreamUrl = try c.decodeIfPresent(String.self, forKey: .directStreamUrl)
+        method = try c.decodeIfPresent(String.self, forKey: .method)
+        assistanceAllowed = try c.decodeIfPresent(Bool.self, forKey: .assistanceAllowed)
+        // Only shown to the user: nothing in there may keep the stream from playing.
+        mediaSource = try? c.decodeIfPresent(OSMMediaSource.self, forKey: .mediaSource)
     }
 }

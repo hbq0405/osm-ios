@@ -602,6 +602,10 @@ struct MediaDetailView: View {
                 else if h >= 1000 { tags.append("1080P") }
                 else if h >= 700 { tags.append("720P") }
             }
+        }
+        // Up front, as the row is wider than the screen.
+        if let bitrate = OSMMediaFormat.bitrate(source.bitrate) { tags.append(bitrate) }
+        if let v = source.videoStream {
             if let range = v.videoRangeType ?? v.videoRange, !range.isEmpty, range.uppercased() != "SDR" {
                 tags.append(range.uppercased())
             }
@@ -620,6 +624,7 @@ struct MediaDetailView: View {
         if let c = source.container, !c.isEmpty {
             tags.append(c.uppercased())
         }
+        if let size = OSMMediaFormat.fileSize(source.size) { tags.append(size) }
         if let plan = source.subtitleTranslation {
             tags.append(plan.isConvertMode ? "繁简转换" : "AI实时字幕")
         }

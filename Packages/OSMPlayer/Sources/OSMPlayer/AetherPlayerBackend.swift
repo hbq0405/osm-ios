@@ -455,6 +455,14 @@ public final class AetherPlayerBackend: OSMPlayerBackendProtocol {
 
     public func seek(toDiscChapter id: Int) { engine.selectChapter(id: id) }
 
+    public var measurements: OSMPlaybackMeasurements {
+        var result = OSMPlaybackMeasurements()
+        result.bufferedSeconds = engine.liveTelemetry?.forwardBufferSeconds
+            ?? (engine.bufferedPosition > currentTimeValue ? engine.bufferedPosition - currentTimeValue : nil)
+        result.droppedFrames = engine.liveTelemetry?.droppedFrameCount
+        return result
+    }
+
     /// Everything fetched for the loaded item so far. `nil` while that is unknown.
     public var downloadedBytes: Int64? {
         // The engine hands an original to the system over a connection inside the device, which says nothing about the

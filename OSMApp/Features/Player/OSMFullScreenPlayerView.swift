@@ -15,7 +15,7 @@ struct OSMFullScreenPlayerView: View {
     @State private var controlsVisible = true
     @State private var hideControlsTask: Task<Void, Never>?
     @State private var isLocked = false
-    @State private var showStatsHUD = false
+    @State private var showsDetails = false
     @State private var titleItem: OSMMediaItem?
     @State private var showTrackSheet = false
     @State private var showEpisodeSheet = false
@@ -140,11 +140,11 @@ struct OSMFullScreenPlayerView: View {
                 }
             }
 
-            // Stats Overlay (Hardware Decode Verification HUD)
-            if showStatsHUD {
+            // What plays and how, see `OSMPlaybackDetails`.
+            if showsDetails, session.activeSource != nil {
                 VStack {
                     HStack {
-                        statsCard
+                        OSMPlaybackDetails(session: session, accent: appState.accentColor)
                         Spacer()
                     }
                     .padding(.top, isCompactWidth && showsControls ? 112 : 74)
@@ -555,8 +555,8 @@ struct OSMFullScreenPlayerView: View {
                     Label("时间和网速", systemImage: "clock")
                 }
             }
-            Toggle(isOn: $showStatsHUD.animation()) {
-                Label("诊断信息", systemImage: "waveform.path.ecg")
+            Toggle(isOn: $showsDetails.animation()) {
+                Label("播放详情", systemImage: "info.circle")
             }
         } label: {
             barIcon("ellipsis")
@@ -900,37 +900,6 @@ struct OSMFullScreenPlayerView: View {
             }
             .padding(.bottom, 40)
         }
-    }
-
-    private var statsCard: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("实时诊断 · \(session.diagnostics.shortDecodeBadge)")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(appState.accentColor)
-            Text("引擎：AetherEngine")
-            if let transcode = session.transcode {
-                Text("播放方式：服务器转码 \(session.quality.isTranscoded ? session.quality.label : "") \(transcode.method)")
-            } else {
-                Text("播放方式：原画直放")
-            }
-            Text("视频解码：\(session.diagnostics.displayVideoDecoder)")
-            if !session.diagnostics.audioDecoder.isEmpty {
-                Text("音频管线：\(session.diagnostics.audioDecoder)")
-            }
-            Text("动态范围：\(session.diagnostics.dynamicRange) \(session.diagnostics.sourceDynamicRange.isEmpty ? "" : "(源 \(session.diagnostics.sourceDynamicRange))")")
-            if let container = session.activeSource?.container {
-                Text("封装容器：\(container.uppercased())")
-            }
-            Text("弹幕：已加载 \(session.danmaku.timeline.comments.count) 条")
-            if session.isSubtitleTranslationActive {
-                let statusSuffix = session.subtitleTranslationComplete ? "（已完成）" : "（窗口实时翻译中）"
-                Text("实时字幕：\(session.subtitleTranslationLabel ?? "已开启") · \(session.subtitleTranslationCueCount) 条\(statusSuffix)")
-            }
-        }
-        .font(.caption2.monospaced())
-        .foregroundStyle(.white.opacity(0.92))
-        .padding(12)
-        .osmGlassCard(cornerRadius: 14)
     }
 
     private var trackAndSubtitleSheet: some View {
