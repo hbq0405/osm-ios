@@ -38,6 +38,13 @@ public enum OSMImagePipeline {
         return try? await pipeline.image(for: request)
     }
 
+    /// Loads original raw image bytes through the shared pipeline (reusing the disk cache and account scope key).
+    public static func data(for url: URL) async throws -> Data {
+        let request = request(for: url)
+        let (data, _) = try await pipeline.data(for: request)
+        return data
+    }
+
     /// Downloads images of upcoming list items to the disk cache at low priority.
     public static func prefetch(_ urls: [URL?]) {
         prefetcher.startPrefetching(with: urls.compactMap { $0.map { request(for: $0) } })

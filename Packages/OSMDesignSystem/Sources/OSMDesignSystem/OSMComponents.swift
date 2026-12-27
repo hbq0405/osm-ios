@@ -354,31 +354,17 @@ public struct OSMLibraryCard: View {
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
             .overlay {
                 if let imageURL {
-                    OSMRemoteImage(url: imageURL, transaction: Transaction(animation: .easeOut(duration: 0.2))) { phase in
-                        switch phase {
-                        case .success(let image):
-                            Color.clear
-                                .overlay {
-                                    image
-                                        .resizable()
-                                        .scaledToFill()
-                                }
-                                .clipped()
-                                .overlay(alignment: .bottomLeading) {
-                                    if showItemCountBadge, let count = itemCount {
-                                        Text("\(count) 项")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.white.opacity(0.92))
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(Color.black.opacity(0.45), in: Capsule())
-                                            .padding(10)
-                                    }
-                                }
-                        case .failure, .empty:
-                            fallbackCard
-                        @unknown default:
-                            fallbackCard
+                    OSMAnimatedCoverImage(url: imageURL) {
+                        fallbackCard
+                    } overlay: {
+                        if showItemCountBadge, let count = itemCount {
+                            Text("\(count) 项")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.45), in: Capsule())
+                                .padding(10)
                         }
                     }
                 } else {

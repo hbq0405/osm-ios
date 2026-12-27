@@ -27,6 +27,11 @@ let package = Package(
             ],
             path: "Sources/OSMDesignSystem",
             resources: [.process("Resources")]
+        ),
+        .testTarget(
+            name: "OSMDesignSystemTests",
+            dependencies: ["OSMDesignSystem"],
+            path: "Tests/OSMDesignSystemTests"
         )
     ]
 )
