@@ -226,10 +226,15 @@ private enum OSMCoverContentState: @unchecked Sendable {
 /// Cover image view that transparently plays Animated WebP covers frame-by-frame while keeping
 /// static covers (JPG/PNG/static WebP) on a lightweight single-frame static rendering path.
 public struct OSMAnimatedCoverImage<Placeholder: View, LoadedOverlay: View>: View {
-    private struct LoadKey: Equatable {
+    private struct CoverID: Equatable {
         let url: URL
         let scopeKey: String
-        let hasValidSize: Bool
+    }
+
+    private struct LoadKey: Equatable {
+        let cover: CoverID
+        /// `0` until the view has a size.
+        let maxPixelSize: Int
     }
 
     private let url: URL
@@ -241,6 +246,8 @@ public struct OSMAnimatedCoverImage<Placeholder: View, LoadedOverlay: View>: Vie
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var contentState: OSMCoverContentState = .loading
+    /// What `contentState` was decoded from, so reappearing does not load the same cover again.
+    @State private var loadedKey: LoadKey?
     @State private var isAppeared = false
     @State private var isScrollVisible = true
 
@@ -263,9 +270,8 @@ public struct OSMAnimatedCoverImage<Placeholder: View, LoadedOverlay: View>: Vie
             let hasValidSize = geo.size.width > 0 && geo.size.height > 0
             let maxPixelSize = Self.bucketedMaxPixelSize(for: geo.size, scale: displayScale)
             let loadKey = LoadKey(
-                url: url,
-                scopeKey: OSMImagePipeline.scope.key,
-                hasValidSize: hasValidSize
+                cover: CoverID(url: url, scopeKey: OSMImagePipeline.scope.key),
+                maxPixelSize: hasValidSize ? maxPixelSize : 0
             )
 
             coverBody(maxPixelSize: maxPixelSize)
@@ -275,8 +281,7 @@ public struct OSMAnimatedCoverImage<Placeholder: View, LoadedOverlay: View>: Vie
                 .onDisappear { isAppeared = false }
                 .modifier(ScrollVisibilityObserver(isVisible: $isScrollVisible))
                 .task(id: loadKey) {
-                    guard hasValidSize else { return }
-                    await loadCover(url: url, maxPixelSize: maxPixelSize)
+                    await loadCover(loadKey)
                 }
         }
     }
@@ -327,12 +332,14 @@ public struct OSMAnimatedCoverImage<Placeholder: View, LoadedOverlay: View>: Vie
         return min(1920, max(128, bucketed))
     }
 
-    private func loadCover(url: URL, maxPixelSize: Int) async {
-        do {
-            let data = try await OSMImagePipeline.data(for: url)
-            guard !Task.isCancelled else { return }
+    private func loadCover(_ key: LoadKey) async {
+        let maxPixelSize = key.maxPixelSize
+        guard maxPixelSize > 0 else { return }
+        if let loadedKey, loadedKey.cover == key.cover, loadedKey.maxPixelSize >= maxPixelSize { return }
 
-            let decoded = await Task.detached(priority: .utility) { () -> OSMCoverContentState in
+        var decoded = OSMCoverContentState.failed
+        if let data = try? await OSMImagePipeline.data(for: key.cover.url), !Task.isCancelled {
+            decoded = await Task.detached(priority: .utility) { () -> OSMCoverContentState in
                 if OSMAnimatedWebP.isAnimatedWebP(data),
                    let sequence = OSMAnimatedWebPSequence(data: data),
                    let firstFrame = sequence.decodeFrame(at: 0, maxPixelSize: maxPixelSize) {
@@ -343,16 +350,18 @@ public struct OSMAnimatedCoverImage<Placeholder: View, LoadedOverlay: View>: Vie
                 }
                 return .failed
             }.value
+        }
 
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                contentState = decoded
-            }
-        } catch {
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                contentState = .failed
-            }
+        guard !Task.isCancelled else { return }
+        if case .failed = decoded {
+            // A failed reload at a larger size keeps the cover that is already shown.
+            guard loadedKey?.cover != key.cover else { return }
+            loadedKey = nil
+        } else {
+            loadedKey = key
+        }
+        withAnimation(.easeOut(duration: 0.2)) {
+            contentState = decoded
         }
     }
 }
@@ -561,6 +570,13 @@ private final class OSMAnimatedWebPUIView: UIView {
 
         let nextIndex = (currentFrameIndex + 1) % sequence.frameCount
 
+        // The last loop ends on its last frame: nothing is prefetched after it, so do not wait for a buffer.
+        if nextIndex == 0, sequence.loopCount > 0, completedLoops + 1 >= sequence.loopCount {
+            completedLoops += 1
+            stopDisplayLink()
+            return
+        }
+
         if bufferedFrameIndex == nextIndex, let readyImage = bufferedImage {
             elapsedInCurrentFrame -= currentDuration
             if elapsedInCurrentFrame >= currentDuration {
@@ -569,12 +585,6 @@ private final class OSMAnimatedWebPUIView: UIView {
 
             if nextIndex == 0 {
                 completedLoops += 1
-                if hasFinishedLoops {
-                    bufferedFrameIndex = nil
-                    bufferedImage = nil
-                    stopDisplayLink()
-                    return
-                }
             }
 
             currentFrameIndex = nextIndex

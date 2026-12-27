@@ -372,6 +372,8 @@ public struct OSMLibraryCard: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            // An animated cover takes no touches itself, so the card has to say where it can be tapped.
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(OSMTheme.hairline, lineWidth: 0.5)
