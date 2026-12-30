@@ -297,7 +297,7 @@ public struct OSMAnimatedCoverImage<Placeholder: View, LoadedOverlay: View>: Vie
                 isPlaying: shouldAnimate,
                 resetToFirstFrameWhenPaused: reduceMotion
             )
-            .overlay(alignment: .bottomLeading) {
+            .overlay(alignment: .topTrailing) {
                 loadedOverlay()
             }
             .transition(.opacity)
@@ -309,7 +309,7 @@ public struct OSMAnimatedCoverImage<Placeholder: View, LoadedOverlay: View>: Vie
                         .scaledToFill()
                 }
                 .clipped()
-                .overlay(alignment: .bottomLeading) {
+                .overlay(alignment: .topTrailing) {
                     loadedOverlay()
                 }
                 .transition(.opacity)

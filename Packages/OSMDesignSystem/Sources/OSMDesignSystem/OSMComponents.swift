@@ -357,15 +357,7 @@ public struct OSMLibraryCard: View {
                     OSMAnimatedCoverImage(url: imageURL) {
                         fallbackCard
                     } overlay: {
-                        if showItemCountBadge, let count = itemCount {
-                            Text("\(count) 项")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.black.opacity(0.45), in: Capsule())
-                                .padding(10)
-                        }
+                        itemCountBadge
                     }
                 } else {
                     fallbackCard
@@ -389,23 +381,33 @@ public struct OSMLibraryCard: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: iconName)
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(accent)
-                    Text(library.name)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(OSMTheme.textPrimary)
-                        .lineLimit(1)
-                }
-                if showItemCountBadge, let count = itemCount {
-                    Text("\(count) 项")
-                        .font(.caption2)
-                        .foregroundStyle(OSMTheme.textSecondary)
-                }
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accent)
+                Text(library.name)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(OSMTheme.textPrimary)
+                    .lineLimit(1)
             }
             .padding(12)
+        }
+        .overlay(alignment: .topTrailing) {
+            itemCountBadge
+        }
+    }
+
+    /// Sits in the top trailing corner: the generated cover has the library title baked in at the bottom left.
+    @ViewBuilder
+    private var itemCountBadge: some View {
+        if showItemCountBadge, let count = itemCount {
+            Text("\(count) 项")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.black.opacity(0.45), in: Capsule())
+                .padding(10)
         }
     }
 }
