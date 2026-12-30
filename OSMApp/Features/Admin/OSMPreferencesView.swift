@@ -34,6 +34,7 @@ struct OSMPreferencesView: View {
     @Environment(OSMAppState.self) private var appState
     @State private var isChangingLock = false
     @State private var isChangingRemembered = false
+    @AppStorage(OSMOrientation.startsInLandscapeKey) private var startsInLandscape = true
 
     var body: some View {
         Group {
@@ -101,6 +102,11 @@ struct OSMPreferencesView: View {
                 Toggle("启用轮播图", isOn: binding(preferences.homeCarousel) { .homeCarousel($0) })
                 Picker("片头片尾", selection: binding(preferences.skipMode) { .skipMode($0) }) {
                     ForEach(OSMSkipMode.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    Toggle(isOn: $startsInLandscape) {
+                        label("播放视频默认横屏", "打开视频时自动转为横屏，只对这台设备生效")
+                    }
                 }
                 Toggle(isOn: binding(preferences.prefersMusicVideoAudio) { .prefersMusicVideoAudio($0) }) {
                     label("MV 优先播放音乐原声", "音乐库中有对应歌曲时，用歌曲的声音代替 MV 自带的声音")

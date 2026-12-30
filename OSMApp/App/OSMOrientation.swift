@@ -3,6 +3,9 @@ import UIKit
 /// Turns the screen to landscape on request, also while the system's portrait orientation lock is on.
 @MainActor
 enum OSMOrientation {
+    /// Whether videos open in landscape. Kept on this device only.
+    static let startsInLandscapeKey = "osm.ios.player.startsInLandscape"
+
     fileprivate static var forcesLandscape = false
 
     static func enterLandscape() {

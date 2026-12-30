@@ -22,6 +22,7 @@ struct OSMFullScreenPlayerView: View {
     @State private var showDanmakuSheet = false
     @State private var showDiscMenu = false
     @AppStorage("osm.ios.player.showsInfoLine") private var showsInfoLine = false
+    @AppStorage(OSMOrientation.startsInLandscapeKey) private var startsInLandscape = true
     /// Tells why no danmaku appear, for a moment after they have been switched on.
     @State private var explainsDanmaku = false
     @State private var isLongPressSpeedBoost = false
@@ -238,6 +239,7 @@ struct OSMFullScreenPlayerView: View {
             explainsDanmaku = false
         }
         .task {
+            if startsInLandscape, UIDevice.current.userInterfaceIdiom == .phone { OSMOrientation.enterLandscape() }
             playback.startIfNeeded()
             scheduleAutoHide()
         }
